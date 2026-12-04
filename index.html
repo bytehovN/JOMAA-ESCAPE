@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>JOMÂA ESCAPE - Milestone 3C</title>
+<title>JOMÂA ESCAPE - Milestone 4B</title>
 <style>
   html, body { margin: 0; height: 100%; overflow: hidden; }
   body {
@@ -23,8 +23,8 @@
 <body>
 
 <header>
-  <h1>JOMÂA ESCAPE - Milestone 3C</h1>
-  <p>Move: Arrow keys or WASD. <b>M</b> = camera view. <b>C</b> = collision layer. <b>G</b> = tile grid. <b>P</b> = Shoha routes + home zone. <b>V</b> = detection zones. <b>R</b> = restart round.</p>
+  <h1>JOMÂA ESCAPE - Milestone 4B</h1>
+  <p>Move: Arrow keys or WASD. <b>M</b> = camera view. <b>C</b> = collision layer. <b>G</b> = tile grid. <b>P</b> = Shoha routes + home zone. <b>V</b> = detection zones. <b>T</b> = follower trail. <b>R</b> = restart round. Touch the green circles (3echran) to collect them; they then follow you.</p>
   <button id="viewButton" type="button">Show full map (M)</button>
 </header>
 <canvas id="game"></canvas>
@@ -56,6 +56,29 @@ const CONFIG = {
     searchSeconds: 4,           // how long a Shoha keeps searching after it loses you
     turnSpeedDegrees: 180,      // how fast a searching Shoha turns toward you
     detectWhileWaiting: false   // false: Father does not watch while he waits at home
+  },
+
+  // FRIENDS (3echran): Milestone 4A
+  friends: {
+    requiredCount: 3,               // how many friends must be collected
+    minDistanceFromStartTiles: 3,   // a friend spawns at least this far from the player's start tile
+    minDistanceBetweenTiles: 6,     // ...and at least this far from every other friend
+    size: 16,                       // keep this <= tileSize
+    color: "#7CFC00"
+  },
+
+  // the mosque's tiles (must match the green 'm' area of the map). Friends never spawn here.
+  mosqueZone: { firstCol: 12, lastCol: 17, firstRow: 1, lastRow: 4 },
+
+  // FOLLOWERS: Milestone 4B
+  followers: {
+    spacing: 32,          // distance along the trail between neighbours, in px
+    minSample: 1,         // a new breadcrumb whenever the player has moved this far, in px
+    rewindTolerance: 32,  // walking back within this many px of your own trail counts as retracing it (keep = spacing)
+    rewindWindow: 64,     // only the last this-many px of the trail can be rewound (keep = 2 x spacing)
+    joinSeconds: 0.25,    // how long a newly collected friend takes to slide into its place
+    slideSpeedFactor: 6,  // a follower may slide along the trail at most this many times the player's speed
+    maxPoints: 20000      // safety limit for the trail length (oldest half is dropped beyond this)
   },
 
   // the four named Shoha. speed = player speed x speedMultiplier
@@ -227,6 +250,7 @@ let showCollision = false;
 let showGrid = false;
 let fullMapView = false;
 let showDetection = true;   // V: draw proximity circles and vision cones
+let showTrail = false;      // T: draw the follower breadcrumb trail
 
 const viewButton = document.getElementById("viewButton");
 
@@ -247,6 +271,7 @@ window.addEventListener("keydown", (e) => {
     if (e.code === "KeyG") showGrid = !showGrid;
     if (e.key.toLowerCase() === "p") showPath = !showPath;
     if (e.key.toLowerCase() === "v") showDetection = !showDetection;
+    if (e.key.toLowerCase() === "t") showTrail = !showTrail;
     if (e.key.toLowerCase() === "r") resetRound();
     // e.key is the letter actually typed, so M also works on AZERTY keyboards
     if (e.key.toLowerCase() === "m") toggleView();
@@ -384,6 +409,8 @@ function findPath(start, goal) {
 let shohaList = [];
 let showPath = true;
 let hasLeftHome = false;
+let friends = [];            // the friends of this round
+let collectedCount = 0;      // how many of them the player has touched
 let gameState = "playing";   // "playing" or "caught"
 let caughtBy = null;         // name of the Shoha who caught the player
 let dangerLevel = 0;         // 0..1, drives the red screen-edge pulse
@@ -453,6 +480,8 @@ function resetRound() {
   gameState = "playing";
   caughtBy = null;
   dangerLevel = 0;
+  spawnFriends();
+  resetTrail();
 }
 
 // is the CENTRE of the player inside the home zone?
@@ -830,6 +859,377 @@ function drawCaughtOverlay() {
 }
 
 
+// ============================================================
+// FRIENDS (Milestone 4A)
+//   spawnFriends()  : chooses random valid tiles at the start of a round
+//   updateFriends() : collects a friend when the player touches it
+// ============================================================
+function isMosqueTile(col, row) {
+  const z = CONFIG.mosqueZone;
+  return col >= z.firstCol && col <= z.lastCol && row >= z.firstRow && row <= z.lastRow;
+}
+
+// distance between two tiles, measured in tiles
+function tileDistance(a, b) {
+  return Math.hypot(a.col - b.col, a.row - b.row);
+}
+
+function spawnFriends() {
+  const F = CONFIG.friends;
+
+  // 1. every tile a friend is ALLOWED on: walkable, not the mosque,
+  //    far enough from the player's start, and reachable on foot
+  const allowed = [];
+  for (let row = 0; row < ROWS; row++) {
+    for (let col = 0; col < COLS; col++) {
+      const tile = { col: col, row: row };
+      if (isBlockedTile(col, row)) continue;
+      if (isMosqueTile(col, row)) continue;
+      if (tileDistance(tile, CONFIG.startTile) < F.minDistanceFromStartTiles) continue;
+      if (findPath(CONFIG.startTile, tile) === null) continue;   // unreachable pocket
+      allowed.push(tile);
+    }
+  }
+
+  // 2. pick tiles one by one, keeping them spread apart
+  const chosen = [];
+  while (chosen.length < F.requiredCount && allowed.length > 0) {
+    const farEnough = allowed.filter((t) =>
+      chosen.every((c) => tileDistance(t, c) >= F.minDistanceBetweenTiles));
+
+    let pick;
+    if (farEnough.length > 0) {
+      pick = farEnough[Math.floor(Math.random() * farEnough.length)];
+    } else {
+      // the map has no room left for the wanted spacing: take the tile farthest from the others
+      console.warn("Friends: not enough room for a " + F.minDistanceBetweenTiles + "-tile spacing; relaxing it.");
+      let bestScore = -1;
+      for (const t of allowed) {
+        const score = Math.min(...chosen.map((c) => tileDistance(t, c)));
+        if (score > bestScore) { bestScore = score; pick = t; }
+      }
+    }
+    chosen.push(pick);
+    allowed.splice(allowed.indexOf(pick), 1);
+  }
+
+  if (chosen.length < F.requiredCount) {
+    console.warn("Friends: only " + chosen.length + " valid tiles for " + F.requiredCount + " friends.");
+  }
+
+  friends = chosen.map((tile) => {
+    const position = tilePosition(tile, F.size);
+    return { tile: tile, size: F.size, x: position.x, y: position.y, collected: false };
+  });
+  collectedCount = 0;
+}
+
+// touching = the two squares overlap
+function updateFriends() {
+  for (const f of friends) {
+    if (f.collected) continue;
+    const touching = player.x < f.x + f.size && player.x + player.size > f.x &&
+                     player.y < f.y + f.size && player.y + player.size > f.y;
+    if (touching) {
+      f.collected = true;       // it can only be collected once
+      collectedCount++;
+      addFollower(f);           // it now follows the player
+    }
+  }
+}
+
+function allFriendsCollected() {
+  return friends.length > 0 && collectedCount >= friends.length;
+}
+
+// one line for the debug box: where every friend stands
+function friendsStatus() {
+  return "friends: " + friends.map((f) => f.collected ? "got" : "(" + f.tile.col + "," + f.tile.row + ")").join(" ");
+}
+
+function drawFriends() {
+  for (const f of friends) {
+    if (f.collected) continue;
+    const cx = f.x + f.size / 2;
+    const cy = f.y + f.size / 2;
+    ctx.fillStyle = CONFIG.friends.color;
+    ctx.beginPath();
+    ctx.arc(cx, cy, f.size / 2, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = "#fff";
+    ctx.lineWidth = 2;
+    ctx.stroke();
+
+    ctx.textAlign = "center";
+    ctx.textBaseline = "bottom";
+    ctx.font = "bold 10px Arial";
+    ctx.lineWidth = 3;
+    ctx.lineJoin = "round";
+    ctx.strokeStyle = "#000";
+    ctx.strokeText("Friend", cx, f.y - 2);
+    ctx.fillStyle = "#fff";
+    ctx.fillText("Friend", cx, f.y - 2);
+  }
+}
+
+// counter in the top-right corner (screen coordinates)
+function drawFriendHud() {
+  const w = canvas.clientWidth;
+  const text = "Friends: " + collectedCount + " / " + CONFIG.friends.requiredCount;
+  ctx.font = "bold 20px Arial";
+  const boxWidth = ctx.measureText(text).width + 20;
+  ctx.fillStyle = "rgba(0, 0, 0, 0.65)";
+  ctx.fillRect(w - boxWidth - 8, 8, boxWidth, 34);
+  ctx.textAlign = "right";
+  ctx.textBaseline = "top";
+  ctx.fillStyle = allFriendsCollected() ? "#7CFC00" : "#fff";
+  ctx.fillText(text, w - 18, 15);
+
+  if (allFriendsCollected()) {
+    // placeholder only: real victory logic comes in a later milestone
+    ctx.textAlign = "center";
+    ctx.font = "bold 16px Arial";
+    ctx.fillStyle = "rgba(0, 0, 0, 0.65)";
+    ctx.fillRect(w / 2 - 190, 8, 380, 28);
+    ctx.fillStyle = "#7CFC00";
+    ctx.fillText("All friends collected! (victory comes later)", w / 2, 13);
+  }
+}
+
+
+// ============================================================
+// FOLLOWERS (Milestone 4B)
+//   The player leaves "breadcrumbs" (trail) where they walk.
+//   Follower number k stands on the trail k * spacing pixels behind the player.
+//   Walking BACKWARDS over your own trail rewinds it, so followers move
+//   ahead of you instead of crossing through you.
+// ============================================================
+let followers = [];   // collected friends, in collection order (first = nearest the player)
+let trail = [];       // breadcrumbs {x, y, d}: d = distance along the trail from its start
+
+// Start of a round: followers disappear, and the trail begins with a short
+// "tail" behind the start tile so there is always room behind the player.
+function resetTrail() {
+  const T = CONFIG.tileSize;
+  const needed = 2 * (CONFIG.friends.requiredCount + 1) * CONFIG.followers.spacing;   // plenty of room behind the start
+  followers = [];
+  trail = [];
+  let d = 0;
+  findSeedTail(needed).forEach((tile, i) => {
+    const x = (tile.col + 0.5) * T;
+    const y = (tile.row + 0.5) * T;
+    if (i > 0) d += Math.hypot(x - trail[i - 1].x, y - trail[i - 1].y);
+    trail.push({ x: x, y: y, d: d });
+  });
+}
+
+// A walkable route (using A*) that ends on the player's start tile and is at least `needed` px long.
+function findSeedTail(needed) {
+  const T = CONFIG.tileSize;
+  const start = CONFIG.startTile;
+  const tiles = [];
+  for (let row = 0; row < ROWS; row++) {
+    for (let col = 0; col < COLS; col++) {
+      if (isBlockedTile(col, row)) continue;
+      const dist = tileDistance({ col: col, row: row }, start);
+      if (dist >= 1) tiles.push({ col: col, row: row, dist: dist });
+    }
+  }
+  tiles.sort((a, b) => a.dist - b.dist);
+  for (const tile of tiles) {
+    const path = findPath(tile, start);
+    if (path !== null && (path.length - 1) * T >= needed) return path;
+  }
+  return [start];
+}
+
+// Called every frame after the player has moved.
+function recordTrail() {
+  const F = CONFIG.followers;
+  const px = player.x + player.size / 2;
+  const py = player.y + player.size / 2;
+  if (trail.length === 0) { trail.push({ x: px, y: py, d: 0 }); return; }
+
+  let last = trail[trail.length - 1];
+  const moved = Math.hypot(px - last.x, py - last.y);
+  if (moved < F.minSample) return;                       // standing still: no new breadcrumb
+
+  // 1. are we walking back over our own trail? then cut the trail back (rewind)
+  rewindTrail(px, py, (px - last.x) / moved, (py - last.y) / moved);
+
+  // 2. drop a breadcrumb at the new position
+  last = trail[trail.length - 1];
+  const gap = Math.hypot(px - last.x, py - last.y);
+  if (gap >= F.minSample) trail.push({ x: px, y: py, d: last.d + gap });
+
+  if (trail.length > F.maxPoints) trail.splice(0, trail.length >> 1);   // keep memory bounded
+}
+
+// (px, py) is the new player position, (vx, vy) the direction just walked (length 1).
+// If the player is moving AGAINST a recent piece of the trail and is within
+// rewindTolerance of it, the trail is cut back to that point.
+function rewindTrail(px, py, vx, vy) {
+  const F = CONFIG.followers;
+  const length = trail[trail.length - 1].d;
+  for (let i = trail.length - 1; i >= 1; i--) {
+    const B = trail[i];                                  // newer end of this piece
+    const A = trail[i - 1];                              // older end
+    if (length - B.d > F.rewindWindow) break;            // too far back to rewind
+    const sx = B.x - A.x;
+    const sy = B.y - A.y;
+    const len2 = sx * sx + sy * sy;
+    if (len2 < 1e-9) continue;
+    const len = Math.sqrt(len2);
+    if ((vx * sx + vy * sy) / len > -0.5) continue;      // not moving against it
+    let t = ((px - A.x) * sx + (py - A.y) * sy) / len2;  // closest point on the piece
+    t = Math.max(0, Math.min(1, t));
+    const qx = A.x + t * sx;
+    const qy = A.y + t * sy;
+    if (Math.hypot(px - qx, py - qy) > F.rewindTolerance) continue;
+    // never cut away the part of the trail a follower is standing on (they would jump)
+    const cutAt = A.d + t * len;
+    if (followers.length > 0 && followers[0].arc !== undefined && cutAt < followers[0].arc) return;
+    // never rewind so far that the followers would have no trail left to stand on
+    if (cutAt - trail[0].d < followers.length * F.spacing) return;
+    // the short link from the cut point to the player must not cross a wall
+    if (!linkIsClear(qx, qy, px, py)) return;
+    trail.length = i;                                    // keep everything up to A...
+    if (t > 0.0001) trail.push({ x: qx, y: qy, d: A.d + t * len });   // ...plus the cut point
+    return;
+  }
+}
+
+// Is a player-sized square free of walls all along the straight line between two points?
+function linkIsClear(x1, y1, x2, y2) {
+  const T = CONFIG.tileSize;
+  const h = player.size / 2;
+  const steps = Math.max(1, Math.ceil(Math.hypot(x2 - x1, y2 - y1) / 4));
+  for (let i = 0; i <= steps; i++) {
+    const x = x1 + (x2 - x1) * i / steps;
+    const y = y1 + (y2 - y1) * i / steps;
+    for (const [ox, oy] of [[-h, -h], [h - 0.01, -h], [-h, h - 0.01], [h - 0.01, h - 0.01]]) {
+      if (isBlockedTile(Math.floor((x + ox) / T), Math.floor((y + oy) / T))) return false;
+    }
+  }
+  return true;
+}
+
+// the point on the trail at distance s from its start
+function trailPointAt(s) {
+  const last = trail[trail.length - 1];
+  if (s >= last.d) return { x: last.x, y: last.y };
+  for (let i = trail.length - 1; i >= 1; i--) {
+    const A = trail[i - 1];
+    const B = trail[i];
+    if (A.d <= s) {
+      const t = B.d > A.d ? (s - A.d) / (B.d - A.d) : 0;
+      return { x: A.x + t * (B.x - A.x), y: A.y + t * (B.y - A.y) };
+    }
+  }
+  return { x: trail[0].x, y: trail[0].y };
+}
+
+// a friend was just collected: it joins the end of the line
+function addFollower(friend) {
+  const cx = friend.x + friend.size / 2;
+  const cy = friend.y + friend.size / 2;
+  followers.push({ cx: cx, cy: cy, fromX: cx, fromY: cy, joinT: 0 });
+}
+
+// Each follower remembers how far along the trail it is (arc).
+// It wants to be one spacing behind the follower in front (the first one: behind the player).
+// If that spot is too close to the player or to any follower in front of it (a very tight zig-zag),
+// it waits further back.
+// It slides to its wanted spot at a limited speed, so it never jumps.
+function updateFollowers(dt) {
+  const F = CONFIG.followers;
+  const T = CONFIG.tileSize;
+  const h = player.size / 2;
+  const r = CONFIG.friends.size / 2;
+  const px = player.x + h;
+  const py = player.y + h;
+  const length = trail[trail.length - 1].d;
+  const maxStep = F.slideSpeedFactor * player.speed * dt;
+  let leaderArc = length;
+  const ahead = [];                                      // positions of the followers in front of this one
+
+  for (let i = 0; i < followers.length; i++) {
+    const f = followers[i];
+
+    // 1. where should it stand?
+    let want = leaderArc - F.spacing;
+    let pos = trailPointAt(want);
+    for (let pushes = 0; pushes < 80 && want > trail[0].d; pushes++) {
+      const tooCloseToPlayer = Math.hypot(pos.x - px, pos.y - py) < h * Math.SQRT2 + r;
+      const tooCloseToLeader = ahead.some((a) => Math.hypot(pos.x - a.x, pos.y - a.y) < 2 * r + 2);
+      if (!tooCloseToPlayer && !tooCloseToLeader) break;
+      want -= 2;                                         // wait a little further back
+      pos = trailPointAt(want);
+    }
+
+    // 2. slide toward it
+    if (f.arc === undefined) f.arc = want;
+    f.arc = Math.min(f.arc, length);                     // the trail may just have been cut
+    f.arc += Math.max(-maxStep, Math.min(maxStep, want - f.arc));
+    const at = trailPointAt(f.arc);
+    f.cx = at.x;
+    f.cy = at.y;
+
+    // 3. a newly collected friend first slides in from where it was touched
+    if (f.joinT < 1) {
+      f.joinT = Math.min(1, f.joinT + dt / F.joinSeconds);
+      const e = f.joinT * f.joinT * (3 - 2 * f.joinT);
+      const x = f.fromX + (at.x - f.fromX) * e;
+      const y = f.fromY + (at.y - f.fromY) * e;
+      if (!isBlockedTile(Math.floor(x / T), Math.floor(y / T))) { f.cx = x; f.cy = y; }
+    }
+
+    leaderArc = f.arc;
+    ahead.push({ x: f.cx, y: f.cy });
+  }
+}
+
+function drawFollowers() {
+  const r = CONFIG.friends.size / 2;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.font = "bold 11px Arial";
+  followers.forEach((f, i) => {
+    ctx.fillStyle = CONFIG.friends.color;
+    ctx.beginPath();
+    ctx.arc(f.cx, f.cy, r, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = "#fff";
+    ctx.lineWidth = 2;
+    ctx.stroke();
+    ctx.fillStyle = "#000";
+    ctx.fillText(String(i + 1), f.cx, f.cy + 1);         // 1 = nearest the player
+  });
+}
+
+// debug (T): the last 400 px of the breadcrumb trail
+function drawTrail() {
+  if (!showTrail || trail.length < 2) return;
+  const length = trail[trail.length - 1].d;
+  let first = trail.length - 1;
+  while (first > 0 && length - trail[first - 1].d < 400) first--;
+  ctx.strokeStyle = "#00e5ff";
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(trail[first].x, trail[first].y);
+  for (let i = first + 1; i < trail.length; i++) ctx.lineTo(trail[i].x, trail[i].y);
+  ctx.stroke();
+  const head = trail[trail.length - 1];
+  ctx.fillStyle = "#00e5ff";
+  ctx.fillRect(head.x - 2, head.y - 2, 4, 4);
+}
+
+function trailStatus() {
+  const length = trail.length > 0 ? trail[trail.length - 1].d : 0;
+  return "trail: " + trail.length + " points, followers: " + followers.length + " (length " + length.toFixed(0) + " px)";
+}
+
+
 resetRound();
 
 // ============================================================
@@ -941,6 +1341,9 @@ function draw() {
   if (showGrid) drawGridLines();
 
   drawDetectionZones();   // cones under the Shoha
+  drawFriends();
+  drawTrail();
+  drawFollowers();
   drawShoha();
   drawAlertMarkers();     // ? and ! above them
 
@@ -965,7 +1368,9 @@ function draw() {
     "camera: " + camera.x.toFixed(0) + ", " + camera.y.toFixed(0) + "   zoom: " + camera.zoom.toFixed(2),
     "screen: " + onScreen.x.toFixed(0) + ", " + onScreen.y.toFixed(0) + "   fps: " + currentFps
 ,
-    ...shohaList.map(shohaStatus)
+    ...shohaList.map(shohaStatus),
+    friendsStatus(),
+    trailStatus()
   ];
   ctx.fillStyle = "rgba(0, 0, 0, 0.65)";
   ctx.font = "12px monospace";
@@ -977,6 +1382,7 @@ function draw() {
   ctx.fillStyle = "#fff";
   lines.forEach((line, i) => ctx.fillText(line, 10, 9 + i * 15));
 
+  drawFriendHud();
   drawCaughtOverlay();
 }
 
@@ -996,6 +1402,9 @@ function loop(timestamp) {
 
   if (gameState === "playing") {
     update(dt);            // 1. move the player
+    recordTrail();         //    ...drop a breadcrumb
+    updateFriends();       //    ...collect any friend touched
+    updateFollowers(dt);   //    ...move the followers along the trail
     updateShoha(dt);       //    ...then the Shoha
     updateDetection(dt);   //    ...then check who notices whom
   }
