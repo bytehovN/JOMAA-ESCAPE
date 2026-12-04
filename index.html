@@ -29,15 +29,17 @@
 <header>
   <h1>JOMÂA ESCAPE - Milestone 5B Stage 3</h1>
   <p>Move: Arrow keys or WASD. <b>M</b> = camera view. <b>C</b> = collision layer. <b>G</b> = tile grid. <b>P</b> = Shoha routes + home zone. <b>V</b> = detection zones. <b>T</b> = follower trail. <b>R</b> = restart from Round 1. <b>Enter</b> = continue. <b>N</b> = TESTING ONLY: skip to next round. Touch the green circles (3echran) to collect them; they then follow you. Collect them all before the khutba timer ends.</p>
-  <button id="viewButton" type="button">Show full map (M)</button>
+  <button id="viewButton" type="button">Show player view (M)</button>
   <button id="settingsButton" type="button">Settings</button>
   <div id="settingsPanel" hidden>
     <label>Speed <input id="speedSlider" type="range" min="0.75" max="1.5" step="0.05" value="0.8">
       <span id="speedValue">0.80×</span></label>
-    <label><input id="musicToggle" type="checkbox" checked> Music on (no sound yet)</label>
+    <label><input id="musicToggle" type="checkbox" checked> Music on</label>
   </div>
 </header>
 <canvas id="game"></canvas>
+<!-- the song: keep this file in the same folder as the game -->
+<audio id="music" src="mUSICCA.mp3" loop preload="auto"></audio>
 
 <script>
 // ============================================================
@@ -340,7 +342,7 @@ const player = {
 const keys = {};
 let showCollision = false;
 let showGrid = false;
-let fullMapView = false;
+let fullMapView = true;     // M: switch between full map and player view
 let showDetection = true;   // V: draw proximity circles and vision cones
 let showTrail = false;      // T: draw the follower breadcrumb trail
 
@@ -364,6 +366,30 @@ const speedSlider = document.getElementById("speedSlider");
 const speedValue = document.getElementById("speedValue");
 const musicToggle = document.getElementById("musicToggle");
 
+// ---- MUSIC ----
+// The song loops and keeps playing between rounds and on the end screens.
+// Browsers block sound until the first key press or click.
+const music = document.getElementById("music");
+music.volume = 0.6;
+music.preservesPitch = true;          // a faster tempo must not sound higher
+let musicUnlocked = false;            // true after the first key press or click
+let musicMissing = false;
+music.addEventListener("error", () => { musicMissing = true; });
+
+function syncMusic() {
+  if (!settings.musicOn) music.pause();
+  else if (musicUnlocked && music.paused) music.play().catch(() => {});   // tried again next input
+}
+
+function setTempo(tempo) {
+  music.defaultPlaybackRate = tempo;  // survives the file still loading
+  music.playbackRate = tempo;
+}
+
+function unlockMusic() { musicUnlocked = true; syncMusic(); }
+window.addEventListener("keydown", unlockMusic);
+window.addEventListener("pointerdown", unlockMusic);
+
 // every Shoha and follower speed is based on player.speed, so they all scale together
 function applySettings() {
   player.speed = CONFIG.playerSpeed * settings.speedMultiplier;
@@ -380,7 +406,8 @@ speedSlider.addEventListener("input", () => {
 });
 speedSlider.addEventListener("change", () => speedSlider.blur());   // keys go back to the game
 musicToggle.addEventListener("change", () => {
-  settings.musicOn = musicToggle.checked;                           // stored only: no audio yet
+  settings.musicOn = musicToggle.checked;
+  syncMusic();
   musicToggle.blur();
 });
 speedSlider.value = settings.speedMultiplier;
@@ -539,7 +566,7 @@ function findPath(start, goal, banned) {
 //           "no route" = start or goal is wrongly placed
 // ============================================================
 let shohaList = [];
-let showPath = true;
+let showPath = false;     // P: show Shoha routes + home zone
 let hasLeftHome = false;
 let friends = [];            // the friends of this round
 let collectedCount = 0;      // how many of them the player has touched
@@ -656,6 +683,7 @@ function difficultyFor(number) {
 function startRound(number) {
   roundNumber = number;
   round = difficultyFor(number);
+  setTempo(round.tempo);
   Object.assign(player, tilePosition(CONFIG.startTile, player.size));
   hasLeftHome = false;
   timeSinceLeaving = 0;
@@ -673,6 +701,7 @@ function startRound(number) {
 
 // defeat or R: back to Round 1
 function newRun() {
+  music.currentTime = 0;          // a new run starts the song again
   startRound(1);
 }
 
@@ -2349,8 +2378,9 @@ function draw() {
     ...shohaList.map(shohaStatus),
     friendsStatus(),
     trailStatus(),
-    "settings: speed " + player.speed.toFixed(0) + " px/s, music " + (settings.musicOn ? "on" : "off") +
-      " | tempo " + round.tempo.toFixed(1) + "x (stored)"
+    "settings: speed " + player.speed.toFixed(0) + " px/s, music " +
+      (musicMissing ? "FILE NOT FOUND" : !settings.musicOn ? "off" : music.paused ? "press a key" : "playing") +
+      " | tempo " + round.tempo.toFixed(1) + "x"
   ];
   ctx.fillStyle = "rgba(0, 0, 0, 0.65)";
   ctx.font = "12px monospace";
