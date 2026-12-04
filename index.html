@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>JOMÂA ESCAPE - Milestone 5B</title>
+<title>JOMÂA ESCAPE - Milestone 5B Stage 3</title>
 <style>
   html, body { margin: 0; height: 100%; overflow: hidden; }
   body {
@@ -27,7 +27,7 @@
 <body>
 
 <header>
-  <h1>JOMÂA ESCAPE - Milestone 5B</h1>
+  <h1>JOMÂA ESCAPE - Milestone 5B Stage 3</h1>
   <p>Move: Arrow keys or WASD. <b>M</b> = camera view. <b>C</b> = collision layer. <b>G</b> = tile grid. <b>P</b> = Shoha routes + home zone. <b>V</b> = detection zones. <b>T</b> = follower trail. <b>R</b> = restart from Round 1. <b>Enter</b> = continue. <b>N</b> = TESTING ONLY: skip to next round. Touch the green circles (3echran) to collect them; they then follow you. Collect them all before the khutba timer ends.</p>
   <button id="viewButton" type="button">Show full map (M)</button>
   <button id="settingsButton" type="button">Settings</button>
@@ -113,13 +113,13 @@ const CONFIG = {
     patrollers: { start: 1,  step: 1,   limit: 3 },    // ordinary patrol Shoha (the 1st never retires)
     // one entry per round transition (Round 1->2, 2->3, ...). null = no increase.
     // after the last entry the difficulty stays the same.
-    // The two "chaser" slots stay null until chasers exist (Stage 3).
+    chasers:    { start: 0,  step: 1,   limit: 2 },    // chasers (Stage 3): Round 6 and Round 15
     schedule: [
       "patrollers", "friends", null,
-      "timer", null /* chaser 1 */, null,
+      "timer", "chasers", null,
       "friends", "timer", null,
       "patrollers", "friends", null,
-      "timer", null /* chaser 2 */, null,
+      "timer", "chasers", null,
       "friends"
     ]
   },
@@ -148,6 +148,26 @@ const CONFIG = {
     lapsBeforeMosque: 4,                          // the "4-lap" patrol
     direct: [[19, 14], [9, 14], [9, 5]],          // start, then via points, then the mosque
     stuckSeconds: 1.5                             // no movement this long: plan the leg again
+  },
+
+  // CHASERS (Stage 3): patrol a fixed loop, then hunt the last SENSED position
+  chaser: {
+    patrolSpeed: 0.6,             // x player speed
+    pursuitSpeed: 0.85,           // x player speed
+    stopTiles: 2,                 // stops this far from a player it is sensing
+    color: "#5c0011",
+    // corners as [col, row], walked in this order, starting at corners[start]
+    loops: [
+      { corners: [[8, 0], [19, 0], [19, 9], [8, 9]],  start: 1 },   // Chaser 1 starts at (19,0)
+      { corners: [[8, 9], [19, 9], [19, 14], [8, 14]], start: 3 }   // Chaser 2 starts at (8,14)
+    ],
+    // same meaning as "detection" below, but only for chasers
+    detection: {
+      proximityRadiusTiles: 4, proximitySeconds: 2,
+      visionDistanceTiles: 3, visionAngleDegrees: 70, visionSeconds: 3,
+      searchSeconds: 4,           // gives up after this long without sensing at all
+      turnSpeedDegrees: 120
+    }
   },
 
   // SETTINGS: the only things that survive a defeat
@@ -608,6 +628,7 @@ function difficultyFor(number) {
     friends: D.friends.start,
     timer: D.timer.start,
     patrollers: D.patrollers.start,
+    chasers: D.chasers.start,
     increases: 0,        // how many real increases so far
     changed: null        // which factor increased on the way into this round
   };
@@ -641,6 +662,7 @@ function startRound(number) {
   timeLeft = round.timer;
   shohaList = CONFIG.shoha.map(createShoha);
   for (let i = 1; i <= round.patrollers; i++) shohaList.push(createPatroller(i));
+  for (let i = 1; i <= round.chasers; i++) shohaList.push(createChaser(i));
   gameState = "playing";
   caughtBy = null;
   lossReason = null;
@@ -714,10 +736,17 @@ function moveAlongPath(shoha, dt) {
     const side = along === "x" ? "y" : "x";
     const target = tilePosition(to, shoha.size);
     if (from.col !== to.col || from.row !== to.row) {                  // look along the route
-      shoha.facing = Math.atan2(to.row - from.row, to.col - from.col);
+      const heading = Math.atan2(to.row - from.row, to.col - from.col);
+      if (shoha.chaser) shoha.heading = heading;       // a chaser turns gradually (see updateShoha)
+      else shoha.facing = heading;
     }
 
-    sideStep -= approach(shoha, side, target[side] + shoha.lane[side], sideStep);
+    // a chaser that is not giving way never adds sideways speed on top of its own
+    const ownBudget = shoha.chaser && !shoha.yielding;
+    if (ownBudget) sideStep = remaining;
+    const sideUsed = approach(shoha, side, target[side] + shoha.lane[side], sideStep);
+    sideStep -= sideUsed;
+    if (ownBudget) remaining -= sideUsed;
     // too far sideways (after a detour): line up first, so no wall corner is cut
     if (Math.abs(shoha[side] - target[side]) > laneOffset() + EPS) return;
 
@@ -1013,8 +1042,11 @@ function keepOffFriends(shoha, dt) {
   }
   const clear = shoha.clear;
   if (!clear) return false;
+  // a pursuing chaser also moves on, unless the place it is heading for IS that friend
+  const onTheMove = isWalking(shoha) || (shoha.chaser !== undefined && shoha.chaser.pursuing &&
+    (shoha.chaser.sensed || !sameTile(pursuitGoal(shoha), clear.friend.tile)));
   if (clear.friend.collected ||
-      (isWalking(shoha) && !under && !isNear(clear.friend, player, C.friendHoldDistance))) {
+      (onTheMove && !under && !isNear(clear.friend, player, C.friendHoldDistance))) {
     shoha.clear = null;
     return false;
   }
@@ -1103,6 +1135,12 @@ function nextLeg(shoha) {
   const P = CONFIG.patrol;
   const r = shoha.route;
   if (r.leaving) { becomeInside(shoha, shoha.path[shoha.path.length - 1]); return; }
+
+  if (r.role === "chaser") {                   // endless loop
+    r.target = (r.target + 1) % r.corners.length;
+    setLeg(shoha, asTile(r.corners[r.target]));
+    return;
+  }
 
   if (r.role === "direct") {
     r.point++;
@@ -1200,8 +1238,159 @@ function createPatroller(number) {
   return shoha;
 }
 
+// ============================================================
+// CHASERS (Milestone 5B Stage 3)
+//   patrol : walks its fixed loop (also while only "suspicious")
+//   pursuit: once searching, heads for the LAST SENSED position.
+//            It never knows where the player is behind a wall.
+//   Having a "route" and being "permanent" keeps it out of the mosque.
+// ============================================================
+function createChaser(number) {
+  const C = CONFIG.chaser;
+  const loop = C.loops[number - 1];
+  const target = (loop.start + 1) % loop.corners.length;
+  const start = asTile(loop.corners[loop.start]);
+  const goal = asTile(loop.corners[target]);
+
+  const shoha = createShoha({
+    id: "chaser" + number,
+    name: "Chaser " + number,
+    color: C.color,
+    permanent: true,
+    speedMultiplier: C.patrolSpeed,
+    start: start,
+    goal: goal
+  });
+  shoha.route = { role: "chaser", corners: loop.corners, target: target, leaving: false };
+  shoha.stuckTimer = 0;
+  shoha.chaser = { pursuing: false, sensed: false, last: null };   // last = {x, y} in pixels
+  setLeg(shoha, goal);
+  shoha.facing = Math.atan2(goal.row - start.row, goal.col - start.col);
+  shoha.heading = shoha.facing;
+  return shoha;
+}
+
+function sameTile(a, b) { return a.col === b.col && a.row === b.row; }
+
+// stand on the current tile and plan from there
+function holdHere(shoha) {
+  const here = tileOf(shoha);
+  shoha.path = [here, here];
+  shoha.next = 1;
+}
+
+// start or end a pursuit when the alert state has changed
+function syncChaser(shoha) {
+  const searching = shoha.alert === "searching";
+  if (searching === shoha.chaser.pursuing) return;
+  shoha.chaser.pursuing = searching;
+  if (searching) holdHere(shoha);
+  else rejoinLoop(shoha);
+}
+
+// back to the nearest corner (by walking distance), then the usual order
+function rejoinLoop(shoha) {
+  const r = shoha.route;
+  const from = tileOf(shoha);
+  const banned = forbiddenTiles(shoha);
+  let best = Infinity;
+  r.corners.forEach((corner, index) => {
+    const path = findPath(from, asTile(corner), banned);
+    if (path !== null && path.length < best) { best = path.length; r.target = index; }
+  });
+  setLeg(shoha, asTile(r.corners[r.target]));
+}
+
+// the tile a pursuing chaser is heading for
+function pursuitGoal(shoha) {
+  const T = CONFIG.tileSize;
+  const last = shoha.chaser.last;
+  const tile = { col: Math.floor(last.x / T), row: Math.floor(last.y / T) };
+  if (!isMosqueTile(tile.col, tile.row)) return tile;
+
+  // last sensed inside the mosque: the reachable outside tile nearest to that
+  // point; if two are equally near, the one with the shorter walk
+  const outside = [];
+  for (let row = 0; row < ROWS; row++) {
+    for (let col = 0; col < COLS; col++) {
+      if (isBlockedTile(col, row) || isMosqueTile(col, row)) continue;
+      outside.push({ col: col, row: row,
+        gap: Math.hypot((col + 0.5) * T - last.x, (row + 0.5) * T - last.y) });
+    }
+  }
+  outside.sort((a, b) => a.gap - b.gap);
+  const from = tileOf(shoha);
+  const banned = forbiddenTiles(shoha);
+  let best = null, steps = Infinity, gap = Infinity;
+  for (const spot of outside) {
+    if (spot.gap > gap + 0.5) break;                 // further than one already found
+    const path = findPath(from, spot, banned);
+    if (path !== null && path.length < steps) {
+      best = { col: spot.col, row: spot.row };
+      steps = path.length;
+      gap = Math.min(gap, spot.gap);
+    }
+  }
+  return best || from;
+}
+
+// follow the way to the last sensed position, choosing the route again at every tile centre
+function movePursuit(shoha, dt) {
+  const C = CONFIG.chaser;
+  const T = CONFIG.tileSize;
+  if (shoha.chaser.sensed && isNear(shoha, player, C.stopTiles * T)) {
+    settle(shoha, dt);                         // close enough: only give way if needed
+    return;
+  }
+
+  let remaining = player.speed * C.pursuitSpeed * dt;
+  let sideStep = player.speed * dt;            // used only while giving way
+
+  for (let i = 0; i < 4 && remaining > EPS; i++) {
+    const from = shoha.path[shoha.next - 1];
+    const to = shoha.path[shoha.next];
+    const along = from.col !== to.col ? "x" : "y";
+    const side = along === "x" ? "y" : "x";
+    const target = tilePosition(to, shoha.size);
+    const waiting = sameTile(from, to) && sameTile(to, pursuitGoal(shoha));
+
+    if (waiting && shoha.yielding &&
+        Math.abs(shoha.x - target.x) <= laneOffset() + EPS &&
+        Math.abs(shoha.y - target.y) <= laneOffset() + EPS) {
+      settle(shoha, dt);
+      return;
+    }
+
+    if (!shoha.yielding) sideStep = remaining;
+    const sideUsed = approach(shoha, side, target[side] + shoha.lane[side], sideStep);
+    sideStep -= sideUsed;
+    if (!shoha.yielding) remaining -= sideUsed;
+    if (Math.abs(shoha[side] - target[side]) > laneOffset() + EPS) return;
+
+    const before = shoha.contact;
+    shoha.contact = false;
+    remaining -= approach(shoha, along, target[along], remaining);
+    const blocked = shoha.contact;
+    shoha.contact = before || blocked;
+
+    const arrived = Math.abs(shoha[along] - target[along]) < EPS ||
+      (blocked && Math.hypot(shoha.x - target.x, shoha.y - target.y) <= CONFIG.collision.arriveDistance);
+    if (!arrived) return;
+
+    const way = findPath(to, pursuitGoal(shoha), forbiddenTiles(shoha));
+    shoha.path = way !== null && way.length > 1 ? way : [to, to];
+    shoha.next = 1;
+    if (blocked || sameTile(shoha.path[1], to)) return;   // blocked, or it has arrived
+  }
+}
+
 function patrolStatus(shoha) {
   const r = shoha.route;
+  if (r.role === "chaser") {
+    if (!shoha.chaser.pursuing) return "loop, to " + r.corners[r.target].join(",");
+    const goal = pursuitGoal(shoha);
+    return "PURSUIT to " + goal.col + "," + goal.row + (shoha.chaser.sensed ? " (sensed)" : " (lost)");
+  }
   if (r.leaving) return r.role + " -> mosque";
   if (r.role === "direct") return "direct, point " + r.point;
   const needed = r.role === "forever" ? CONFIG.patrol.forever.lapsPerLoop : CONFIG.patrol.lapsBeforeMosque;
@@ -1219,10 +1408,19 @@ function updateShoha(dt) {
       shoha.state = "walking";
     }
     if (!shoha.visible) continue;
-    // a searching Shoha stands still (except to give way); when it gives up, it walks on
+    if (shoha.chaser) syncChaser(shoha);
+    // a searching Shoha stands still (except to give way); when it gives up, it walks on.
+    // Only a chaser moves while searching: it pursues.
+    const wasClearing = shoha.clear !== null;
     if (!keepOffFriends(shoha, dt)) {
-      if (isWalking(shoha)) moveAlongPath(shoha, dt);
+      if (shoha.chaser && shoha.chaser.pursuing) {
+        if (wasClearing) holdHere(shoha);
+        movePursuit(shoha, dt);
+      } else if (isWalking(shoha)) moveAlongPath(shoha, dt);
       else settle(shoha, dt);
+    }
+    if (shoha.chaser && shoha.alert !== "searching") {      // patrolling: turn at a limited rate
+      turnToward(shoha, shoha.heading, degToRad(CONFIG.chaser.detection.turnSpeedDegrees) * dt);
     }
     recoverIfStuck(shoha, dt);
     updateBlocking(shoha, dt);
@@ -1242,6 +1440,34 @@ function shohaStatus(shoha) {
   if (shoha.yielding) text += ", giving way";
   if (shoha.clear) text += ", off friend";
   return shoha.data.name + ": " + text + " | " + alertText(shoha);
+}
+
+// placeholder art: a dark crimson diamond with a little skull
+function drawChaserBody(shoha) {
+  const cx = shoha.x + shoha.size / 2;
+  const cy = shoha.y + shoha.size / 2;
+  const r = 14;
+  ctx.beginPath();
+  ctx.moveTo(cx, cy - r);
+  ctx.lineTo(cx + r, cy);
+  ctx.lineTo(cx, cy + r);
+  ctx.lineTo(cx - r, cy);
+  ctx.closePath();
+  ctx.fillStyle = shoha.data.color;
+  ctx.fill();
+  ctx.strokeStyle = "#ffd60a";
+  ctx.lineWidth = 2;
+  ctx.stroke();
+
+  ctx.fillStyle = "#fff";
+  ctx.beginPath();
+  ctx.arc(cx, cy - 2, 5, 0, Math.PI * 2);      // skull
+  ctx.fill();
+  ctx.fillRect(cx - 3, cy + 1, 6, 5);          // jaw
+  ctx.fillStyle = "#000";
+  ctx.fillRect(cx - 3.5, cy - 3, 2.5, 2.5);    // eyes
+  ctx.fillRect(cx + 1, cy - 3, 2.5, 2.5);
+  ctx.fillRect(cx - 0.5, cy + 3, 1, 3);        // teeth gap
 }
 
 function drawShoha() {
@@ -1271,12 +1497,16 @@ function drawShoha() {
   ctx.font = "bold 10px Arial";
   for (const shoha of shohaList) {
     if (!shoha.visible) continue;
-    ctx.fillStyle = shoha.data.color;
-    const edge = (CONFIG.shohaSize - shoha.size) / 2;   // drawn slightly bigger than its body
-    ctx.fillRect(shoha.x - edge, shoha.y - edge, CONFIG.shohaSize, CONFIG.shohaSize);
-    ctx.strokeStyle = "#000";
-    ctx.lineWidth = 1;
-    ctx.strokeRect(shoha.x - edge, shoha.y - edge, CONFIG.shohaSize, CONFIG.shohaSize);
+    if (shoha.chaser) {
+      drawChaserBody(shoha);
+    } else {
+      ctx.fillStyle = shoha.data.color;
+      const edge = (CONFIG.shohaSize - shoha.size) / 2;   // drawn slightly bigger than its body
+      ctx.fillRect(shoha.x - edge, shoha.y - edge, CONFIG.shohaSize, CONFIG.shohaSize);
+      ctx.strokeStyle = "#000";
+      ctx.lineWidth = 1;
+      ctx.strokeRect(shoha.x - edge, shoha.y - edge, CONFIG.shohaSize, CONFIG.shohaSize);
+    }
     if (showCollision) {                                 // C: show the solid body
       ctx.strokeStyle = "#f00";
       ctx.strokeRect(shoha.x, shoha.y, shoha.size, shoha.size);
@@ -1344,7 +1574,13 @@ function canDetect(shoha) {
   return true;
 }
 
+// chasers have their own distances and turn rate
+function rulesFor(shoha) {
+  return shoha.chaser ? CONFIG.chaser.detection : CONFIG.detection;
+}
+
 function clearDetection(shoha) {
+  if (shoha.chaser) shoha.chaser.sensed = false;
   shoha.alert = "calm";
   shoha.proximityTimer = 0;
   shoha.visionTimer = 0;
@@ -1354,15 +1590,15 @@ function clearDetection(shoha) {
 }
 
 function updateDetection(dt) {
-  const D = CONFIG.detection;
   const T = CONFIG.tileSize;
-  const halfCone = degToRad(D.visionAngleDegrees) / 2;
-  const turnStep = degToRad(D.turnSpeedDegrees) * dt;
   const p = centreOf(player);
   let targetDanger = 0;
 
   for (const shoha of shohaList) {
     if (!canDetect(shoha)) { clearDetection(shoha); continue; }
+    const D = rulesFor(shoha);
+    const halfCone = degToRad(D.visionAngleDegrees) / 2;
+    const turnStep = degToRad(D.turnSpeedDegrees) * dt;
 
     const s = centreOf(shoha);
     const dx = p.x - s.x;
@@ -1379,10 +1615,22 @@ function updateDetection(dt) {
     shoha.inCone = clear && distance <= D.visionDistanceTiles * T &&
                    Math.abs(angleDifference(angleToPlayer, shoha.facing)) <= halfCone;
 
+    // a chaser remembers WHERE it sensed the player, and only when it does
+    const sensed = shoha.inProximity || shoha.inCone;
+    if (shoha.chaser) {
+      shoha.chaser.sensed = sensed;
+      if (sensed) shoha.chaser.last = { x: p.x, y: p.y };
+    }
+
     // 3. the state machine
     if (shoha.alert === "searching") {
       // remember where the player was last sensed, and turn toward that spot
-      if (shoha.inProximity || shoha.inCone) shoha.lastKnownAngle = angleToPlayer;
+      if (shoha.chaser) {          // toward the remembered position, from wherever it is now
+        const lx = shoha.chaser.last.x - s.x, ly = shoha.chaser.last.y - s.y;
+        if (Math.hypot(lx, ly) > 2) shoha.lastKnownAngle = Math.atan2(ly, lx);
+      } else if (sensed) {
+        shoha.lastKnownAngle = angleToPlayer;
+      }
       turnToward(shoha, shoha.lastKnownAngle, turnStep);
 
       if (shoha.inCone) {
@@ -1392,6 +1640,9 @@ function updateDetection(dt) {
           // only REPORT the capture; resolveRound() decides the outcome
           if (caughtBy === null) caughtBy = shoha.data.name;
         }
+      } else if (shoha.chaser && sensed) {
+        shoha.visionTimer = 0;
+        shoha.searchTimeLeft = D.searchSeconds;           // a chaser that still senses never gives up
       } else {
         shoha.visionTimer = 0;                            // escaped the cone: vision timer resets
         shoha.searchTimeLeft -= dt;
@@ -1430,7 +1681,7 @@ function updateDetection(dt) {
 
 // short text for the debug box
 function alertText(shoha) {
-  const D = CONFIG.detection;
+  const D = rulesFor(shoha);
   if (!canDetect(shoha)) return shoha.state === "inside" ? "off duty" : "not watching";
   if (shoha.alert === "suspicious") {
     return "suspicious " + shoha.proximityTimer.toFixed(1) + "/" + D.proximitySeconds;
@@ -1458,12 +1709,12 @@ function rayLength(x, y, angle, maxDistance) {
 
 // proximity circle (debug only) and vision cone; the cone stops at walls
 function drawDetectionZones() {
-  const D = CONFIG.detection;
   const T = CONFIG.tileSize;
-  const half = degToRad(D.visionAngleDegrees) / 2;
 
   for (const shoha of shohaList) {
     if (!shoha.visible || !canDetect(shoha)) continue;
+    const D = rulesFor(shoha);
+    const half = degToRad(D.visionAngleDegrees) / 2;
     const searching = shoha.alert === "searching";
     if (!showDetection && !searching) continue;   // a searching Shoha always shows its cone
 
@@ -1497,9 +1748,9 @@ function drawDetectionZones() {
 
 // "?" while suspicious, "!" while searching, plus a small timer bar
 function drawAlertMarkers() {
-  const D = CONFIG.detection;
   for (const shoha of shohaList) {
     if (!shoha.visible || shoha.alert === "calm") continue;
+    const D = rulesFor(shoha);
     const searching = shoha.alert === "searching";
     const cx = shoha.x + shoha.size / 2;
     const colour = searching ? "#ff2d2d" : "#ffd60a";
@@ -1556,7 +1807,8 @@ function drawEndOverlay() {
     const news = {
       friends: "one more friend (" + next.friends + ")",
       timer: "shorter khutba (" + next.timer + " s)",
-      patrollers: "one more patrol Shoha (" + next.patrollers + ")"
+      patrollers: "one more patrol Shoha (" + next.patrollers + ")",
+      chasers: "one more Chaser (" + next.chasers + ")"
     };
     title = "ROUND " + roundNumber + " COMPLETE!";
     colour = "#7CFC00";
