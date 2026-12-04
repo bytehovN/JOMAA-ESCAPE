@@ -1,0 +1,443 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>JOMÂA ESCAPE - Milestone 2.5</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; }
+  body {
+    background: #1b1b1b;
+    color: #ddd;
+    font-family: Arial, sans-serif;
+    display: flex;
+    flex-direction: column;
+  }
+  header { text-align: center; padding: 4px 8px; }
+  h1 { font-size: 18px; margin: 4px 0; }
+  p { font-size: 13px; margin: 4px 0; }
+  /* the canvas takes all the space left under the header */
+  canvas { display: block; flex: 1; width: 100%; min-height: 0; }
+</style>
+</head>
+<body>
+
+<header>
+  <h1>JOMÂA ESCAPE - Milestone 2.5</h1>
+  <p>Move: Arrow keys or WASD. <b>M</b> = camera view. <b>C</b> = collision layer. <b>G</b> = tile grid.</p>
+  <button id="viewButton" type="button">Show full map (M)</button>
+</header>
+<canvas id="game"></canvas>
+
+<script>
+// ============================================================
+// 1. CONFIG: tunable values live here
+// ============================================================
+const CONFIG = {
+  tileSize: 40,          // each tile is tileSize x tileSize pixels
+  playerSize: 20,        // keep this <= tileSize
+  playerSpeed: 180,      // pixels per SECOND
+  maxDeltaTime: 0.05,    // seconds; protects against huge jumps
+  viewTiles: 9,          // player view: tiles visible along the SHORTER side (smaller = more zoom)
+  startTile: { col: 9, row: 7 }   // player starts in the middle of this tile
+};
+
+// ============================================================
+// 2. VISUAL LAYER: what each tile LOOKS like
+//    One character per tile, one string per row.
+//    Legend:
+//      g = ground     r = road      b = ordinary building
+//      h = home       s = shop      m = mosque floor
+// ============================================================
+const visualMap = [
+  "gggggggggrrggggggggg",   // row 0
+  "gbbbgbbbgrrgmmmmmmgg",   // row 1
+  "gbbbgbbbgrrgmmmmmmgg",   // row 2
+  "gbbbgbbbgrrgmmmmmmgg",   // row 3
+  "gbbbgbbbgrrgmmmmmmgg",   // row 4
+  "gggggggggrrggggggggg",   // row 5
+  "gggggggggrrggggggggg",   // row 6
+  "rrrrrrrrrrrrrrrrrrrr",   // row 7
+  "rrrrrrrrrrrrrrrrrrrr",   // row 8
+  "gggggggggrrggggggggg",   // row 9
+  "ghhhgbbbgrrgbbgssssg",   // row 10
+  "ghhhgbbbgrrgbbgssssg",   // row 11
+  "ghhhgbbbgrrgbbgssssg",   // row 12
+  "ghhhgbbbgrrgbbgssssg",   // row 13
+  "gggggggggrrggggggggg"    // row 14
+];
+
+// How each visual character is drawn (placeholder colours for now).
+const VISUAL_TILES = {
+  g: { name: "ground",   color: "#c9b98a" },
+  r: { name: "road",     color: "#555555" },
+  b: { name: "building", color: "#8a6d4b" },
+  h: { name: "home",     color: "#4b7bb0" },
+  s: { name: "shop",     color: "#b0704b" },
+  m: { name: "mosque",   color: "#2e8b57" }
+};
+
+// Text labels drawn on top of areas (col/row are in TILES, not pixels).
+const labels = [
+  { text: "MOSQUE", col: 12, row: 1, w: 6, h: 4 },
+  { text: "HOME",   col: 1,  row: 10, w: 3, h: 4 },
+  { text: "SHOP",   col: 15, row: 10, w: 4, h: 4 }
+];
+
+// ============================================================
+// 3. COLLISION LAYER: where you can and cannot walk
+//    Completely separate from the visual layer above.
+//      .  = walkable     #  = blocked
+//    Note: the mosque floor is walkable (you may enter the mosque).
+// ============================================================
+const WALKABLE = ".";
+const BLOCKED = "#";
+
+const collisionMap = [
+  "....................",   // row 0
+  ".###.###............",   // row 1
+  ".###.###............",   // row 2
+  ".###.###............",   // row 3
+  ".###.###............",   // row 4
+  "....................",   // row 5
+  "....................",   // row 6
+  "....................",   // row 7
+  "....................",   // row 8
+  "....................",   // row 9
+  ".###.###....##.####.",   // row 10
+  ".###.###....##.####.",   // row 11
+  ".###.###....##.####.",   // row 12
+  ".###.###....##.####.",   // row 13
+  "...................."    // row 14
+];
+
+// ============================================================
+// 4. MAP SIZE + SAFETY CHECK
+//    The grid size comes from the visual map. The collision map
+//    must have exactly the same size, or we stop with a message.
+// ============================================================
+const ROWS = visualMap.length;
+const COLS = visualMap[0].length;
+const MAP_WIDTH = COLS * CONFIG.tileSize;     // in pixels
+const MAP_HEIGHT = ROWS * CONFIG.tileSize;
+
+function validateMaps() {
+  const problems = [];
+  if (collisionMap.length !== ROWS) {
+    problems.push("collisionMap has " + collisionMap.length + " rows, expected " + ROWS);
+  }
+  visualMap.forEach((row, i) => {
+    if (row.length !== COLS) problems.push("visualMap row " + i + " has " + row.length + " chars, expected " + COLS);
+    for (const ch of row) {
+      if (!VISUAL_TILES[ch]) { problems.push("visualMap row " + i + ": unknown tile '" + ch + "'"); break; }
+    }
+  });
+  collisionMap.forEach((row, i) => {
+    if (row.length !== COLS) problems.push("collisionMap row " + i + " has " + row.length + " chars, expected " + COLS);
+  });
+  return problems;
+}
+
+// ============================================================
+// 5. CANVAS SETUP
+// ============================================================
+const canvas = document.getElementById("game");
+const ctx = canvas.getContext("2d");
+// Make the canvas's drawing resolution match its size on screen.
+function resizeCanvas() {
+  const ratio = window.devicePixelRatio || 1;   // sharper on high-DPI screens
+  const w = Math.max(1, Math.round(canvas.clientWidth * ratio));
+  const h = Math.max(1, Math.round(canvas.clientHeight * ratio));
+  if (canvas.width !== w || canvas.height !== h) {
+    canvas.width = w;
+    canvas.height = h;
+  }
+}
+resizeCanvas();
+
+const mapProblems = validateMaps();
+if (mapProblems.length > 0) {
+  console.error("Map problems:\n" + mapProblems.join("\n"));
+  ctx.fillStyle = "#300";
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.fillStyle = "#fff";
+  ctx.font = "14px monospace";
+  mapProblems.forEach((p, i) => ctx.fillText(p, 10, 24 + i * 18));
+  throw new Error("Map definition is invalid, see console.");
+}
+
+// ============================================================
+// 6. TILE HELPERS
+// ============================================================
+// Is this tile blocked? Anything OUTSIDE the grid counts as blocked.
+// That single rule is what keeps the player inside the map.
+function isBlockedTile(col, row) {
+  if (col < 0 || row < 0 || col >= COLS || row >= ROWS) return true;
+  return collisionMap[row][col] === BLOCKED;
+}
+
+// ============================================================
+// 7. PLAYER
+// ============================================================
+const player = {
+  size: CONFIG.playerSize,
+  speed: CONFIG.playerSpeed,
+  x: CONFIG.startTile.col * CONFIG.tileSize + (CONFIG.tileSize - CONFIG.playerSize) / 2,
+  y: CONFIG.startTile.row * CONFIG.tileSize + (CONFIG.tileSize - CONFIG.playerSize) / 2
+};
+
+// ============================================================
+// 8. INPUT
+// ============================================================
+const keys = {};
+let showCollision = false;
+let showGrid = false;
+let fullMapView = false;
+
+const viewButton = document.getElementById("viewButton");
+
+function toggleView() {
+  fullMapView = !fullMapView;
+  viewButton.textContent = fullMapView ? "Show player view (M)" : "Show full map (M)";
+}
+
+viewButton.addEventListener("click", () => {
+  toggleView();
+  viewButton.blur();   // give keyboard focus back to the game
+});
+
+window.addEventListener("keydown", (e) => {
+  keys[e.code] = true;
+  if (!e.repeat) {
+    if (e.code === "KeyC") showCollision = !showCollision;
+    if (e.code === "KeyG") showGrid = !showGrid;
+    // e.key is the letter actually typed, so M also works on AZERTY keyboards
+    if (e.key.toLowerCase() === "m") toggleView();
+  }
+  if (["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Space"].includes(e.code)) {
+    e.preventDefault();
+  }
+});
+window.addEventListener("keyup", (e) => { keys[e.code] = false; });
+window.addEventListener("blur", () => { for (const k in keys) keys[k] = false; });
+
+// ============================================================
+// 9. TILE COLLISION
+//    The player is a square. We look at which tiles that square
+//    touches. If any of them is blocked, we push the player back
+//    to the edge of that tile.
+//    We move ONE axis at a time (x, then y) so the player can
+//    slide along walls instead of sticking to them.
+// ============================================================
+const EPS = 0.0001;   // tiny number so touching an edge is not "inside"
+
+function moveAxis(entity, dx, dy) {
+  const T = CONFIG.tileSize;
+
+  entity.x += dx;
+  entity.y += dy;
+
+  // which tiles does the square cover now?
+  const firstCol = Math.floor(entity.x / T);
+  const lastCol  = Math.floor((entity.x + entity.size - EPS) / T);
+  const firstRow = Math.floor(entity.y / T);
+  const lastRow  = Math.floor((entity.y + entity.size - EPS) / T);
+
+  for (let row = firstRow; row <= lastRow; row++) {
+    for (let col = firstCol; col <= lastCol; col++) {
+      if (!isBlockedTile(col, row)) continue;
+
+      // blocked tile touched: push back, depending on movement direction
+      if (dx > 0) entity.x = col * T - entity.size;       // moving right
+      if (dx < 0) entity.x = (col + 1) * T;               // moving left
+      if (dy > 0) entity.y = row * T - entity.size;       // moving down
+      if (dy < 0) entity.y = (row + 1) * T;               // moving up
+    }
+  }
+}
+
+// ============================================================
+// 10. UPDATE
+// ============================================================
+function update(dt) {
+  let dirX = 0;
+  let dirY = 0;
+  if (keys["ArrowLeft"]  || keys["KeyA"]) dirX -= 1;
+  if (keys["ArrowRight"] || keys["KeyD"]) dirX += 1;
+  if (keys["ArrowUp"]    || keys["KeyW"]) dirY -= 1;
+  if (keys["ArrowDown"]  || keys["KeyS"]) dirY += 1;
+
+  // normalize so diagonal movement is not faster
+  const length = Math.hypot(dirX, dirY);
+  if (length > 0) {
+    dirX /= length;
+    dirY /= length;
+  }
+
+  moveAxis(player, dirX * player.speed * dt, 0);
+  moveAxis(player, 0, dirY * player.speed * dt);
+}
+
+// ============================================================
+// 11. CAMERA
+//    WORLD coordinates  = position on the map (player.x, player.y)
+//    SCREEN coordinates = position on the canvas
+//
+//    screen = (world - camera) * zoom + offset
+//
+//    camera.x/y        = world point shown at the view's top-left
+//    camera.zoom       = canvas pixels per world pixel
+//    camera.offsetX/Y  = empty margin, used to centre the full map
+// ============================================================
+const camera = { x: 0, y: 0, zoom: 1, offsetX: 0, offsetY: 0 };
+
+function clamp(value, min, max) {
+  return Math.max(min, Math.min(max, value));
+}
+
+function updateCamera() {
+  if (fullMapView) {
+    // the largest zoom at which the WHOLE map still fits
+    camera.zoom = Math.min(canvas.width / MAP_WIDTH, canvas.height / MAP_HEIGHT);
+    camera.x = 0;
+    camera.y = 0;
+    camera.offsetX = (canvas.width - MAP_WIDTH * camera.zoom) / 2;
+    camera.offsetY = (canvas.height - MAP_HEIGHT * camera.zoom) / 2;
+    return;
+  }
+
+  // zoom so that about viewTiles tiles fit along the shorter side
+  const wanted = Math.min(canvas.width, canvas.height) / (CONFIG.viewTiles * CONFIG.tileSize);
+  // never zoom out so far that the view becomes bigger than the map
+  camera.zoom = Math.max(wanted, canvas.width / MAP_WIDTH, canvas.height / MAP_HEIGHT);
+  camera.offsetX = 0;
+  camera.offsetY = 0;
+
+  // how much of the world fits on the canvas
+  const viewW = canvas.width / camera.zoom;
+  const viewH = canvas.height / camera.zoom;
+
+  // centre on the player, then stop at the map edges
+  camera.x = clamp(player.x + player.size / 2 - viewW / 2, 0, Math.max(0, MAP_WIDTH - viewW));
+  camera.y = clamp(player.y + player.size / 2 - viewH / 2, 0, Math.max(0, MAP_HEIGHT - viewH));
+}
+
+function worldToScreen(x, y) {
+  return {
+    x: (x - camera.x) * camera.zoom + camera.offsetX,
+    y: (y - camera.y) * camera.zoom + camera.offsetY
+  };
+}
+
+// ============================================================
+// 12. DRAW
+// ============================================================
+function drawVisualLayer() {
+  const T = CONFIG.tileSize;
+  for (let row = 0; row < ROWS; row++) {
+    for (let col = 0; col < COLS; col++) {
+      ctx.fillStyle = VISUAL_TILES[visualMap[row][col]].color;
+      ctx.fillRect(col * T, row * T, T + 0.5, T + 0.5);   // +0.5 hides hairline gaps when zoomed
+    }
+  }
+
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.font = "bold 14px Arial";
+  ctx.fillStyle = "#fff";
+  for (const l of labels) {
+    ctx.fillText(l.text, (l.col + l.w / 2) * T, (l.row + l.h / 2) * T);
+  }
+}
+
+function drawCollisionOverlay() {
+  const T = CONFIG.tileSize;
+  ctx.fillStyle = "rgba(255, 0, 0, 0.45)";
+  for (let row = 0; row < ROWS; row++) {
+    for (let col = 0; col < COLS; col++) {
+      if (collisionMap[row][col] === BLOCKED) ctx.fillRect(col * T, row * T, T, T);
+    }
+  }
+}
+
+function drawGridLines() {
+  const T = CONFIG.tileSize;
+  ctx.strokeStyle = "rgba(0, 0, 0, 0.35)";
+  ctx.lineWidth = 1 / camera.zoom;   // stays thin at any zoom
+  ctx.beginPath();
+  for (let c = 0; c <= COLS; c++) { ctx.moveTo(c * T, 0); ctx.lineTo(c * T, MAP_HEIGHT); }
+  for (let r = 0; r <= ROWS; r++) { ctx.moveTo(0, r * T); ctx.lineTo(MAP_WIDTH, r * T); }
+  ctx.stroke();
+}
+
+function draw() {
+  // 1. clear the whole canvas, in screen coordinates
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.fillStyle = "#1b1b1b";
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+  // 2. apply the camera: from now on we can draw using WORLD coordinates
+  ctx.setTransform(
+    camera.zoom, 0, 0, camera.zoom,
+    camera.offsetX - camera.x * camera.zoom,
+    camera.offsetY - camera.y * camera.zoom
+  );
+  drawVisualLayer();
+  if (showCollision) drawCollisionOverlay();
+  if (showGrid) drawGridLines();
+
+  // player
+  ctx.fillStyle = "#e63946";
+  ctx.fillRect(player.x, player.y, player.size, player.size);
+  ctx.strokeStyle = "#fff";
+  ctx.lineWidth = 1;
+  ctx.strokeRect(player.x, player.y, player.size, player.size);
+
+  // 3. debug text: back to screen coordinates so it stays in the corner
+  const ratio = window.devicePixelRatio || 1;
+  ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+
+  const T = CONFIG.tileSize;
+  const centreCol = Math.floor((player.x + player.size / 2) / T);
+  const centreRow = Math.floor((player.y + player.size / 2) / T);
+  const onScreen = worldToScreen(player.x, player.y);
+  const lines = [
+    "world:  " + player.x.toFixed(0) + ", " + player.y.toFixed(0) + "   tile: " + centreCol + "," + centreRow,
+    "camera: " + camera.x.toFixed(0) + ", " + camera.y.toFixed(0) + "   zoom: " + camera.zoom.toFixed(2),
+    "screen: " + onScreen.x.toFixed(0) + ", " + onScreen.y.toFixed(0) + "   fps: " + currentFps
+  ];
+  ctx.fillStyle = "rgba(0, 0, 0, 0.65)";
+  ctx.fillRect(4, 4, 270, 52);
+  ctx.textAlign = "left";
+  ctx.textBaseline = "top";
+  ctx.font = "12px monospace";
+  ctx.fillStyle = "#fff";
+  lines.forEach((line, i) => ctx.fillText(line, 10, 9 + i * 15));
+}
+
+// ============================================================
+// 13. GAME LOOP (delta time)
+// ============================================================
+let lastTime = null;
+let currentFps = 0;
+
+function loop(timestamp) {
+  if (lastTime === null) lastTime = timestamp;
+
+  let dt = (timestamp - lastTime) / 1000;
+  lastTime = timestamp;
+  if (dt > CONFIG.maxDeltaTime) dt = CONFIG.maxDeltaTime;
+  if (dt > 0) currentFps = Math.round(1 / dt);
+
+  update(dt);          // 1. move the player
+  resizeCanvas();      // 2. follow window size changes
+  updateCamera();      // 3. aim the camera at the new position
+  draw();              // 4. draw what the camera sees
+  requestAnimationFrame(loop);
+}
+
+requestAnimationFrame(loop);
+</script>
+
+</body>
+</html>
