@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>JOMÂA ESCAPE - Milestone 4B</title>
+<title>JOMÂA ESCAPE - Milestone 5B</title>
 <style>
   html, body { margin: 0; height: 100%; overflow: hidden; }
   body {
@@ -15,6 +15,10 @@
   }
   header { text-align: center; padding: 4px 8px; }
   h1 { font-size: 18px; margin: 4px 0; }
+  #settingsPanel { font-size: 13px; margin-top: 4px; }
+  #settingsPanel[hidden] { display: none; }
+  #settingsPanel label { margin: 0 10px; white-space: nowrap; }
+  #settingsPanel input { vertical-align: middle; }
   p { font-size: 13px; margin: 4px 0; }
   /* the canvas takes all the space left under the header */
   canvas { display: block; flex: 1; width: 100%; min-height: 0; }
@@ -23,9 +27,15 @@
 <body>
 
 <header>
-  <h1>JOMÂA ESCAPE - Milestone 4B</h1>
-  <p>Move: Arrow keys or WASD. <b>M</b> = camera view. <b>C</b> = collision layer. <b>G</b> = tile grid. <b>P</b> = Shoha routes + home zone. <b>V</b> = detection zones. <b>T</b> = follower trail. <b>R</b> = restart round. Touch the green circles (3echran) to collect them; they then follow you.</p>
+  <h1>JOMÂA ESCAPE - Milestone 5B</h1>
+  <p>Move: Arrow keys or WASD. <b>M</b> = camera view. <b>C</b> = collision layer. <b>G</b> = tile grid. <b>P</b> = Shoha routes + home zone. <b>V</b> = detection zones. <b>T</b> = follower trail. <b>R</b> = restart from Round 1. <b>Enter</b> = continue. <b>N</b> = TESTING ONLY: skip to next round. Touch the green circles (3echran) to collect them; they then follow you. Collect them all before the khutba timer ends.</p>
   <button id="viewButton" type="button">Show full map (M)</button>
+  <button id="settingsButton" type="button">Settings</button>
+  <div id="settingsPanel" hidden>
+    <label>Speed <input id="speedSlider" type="range" min="0.75" max="1.5" step="0.05" value="0.8">
+      <span id="speedValue">0.80×</span></label>
+    <label><input id="musicToggle" type="checkbox" checked> Music on (no sound yet)</label>
+  </div>
 </header>
 <canvas id="game"></canvas>
 
@@ -44,7 +54,23 @@ const CONFIG = {
   // leaving this rectangle of tiles starts the Father's countdown
   homeZone: { firstCol: 0, lastCol: 4, firstRow: 9, lastRow: 14 },
 
-  shohaSize: 20,                  // keep this <= tileSize
+  shohaSize: 20,                  // how big a Shoha is DRAWN
+  shohaBody: 16,                  // how big its solid body is (Milestone 5B)
+
+  // COLLISION between the player and Shoha (Milestone 5B)
+  collision: {
+    blockSeconds: 1,          // blocked this long: the Shoha detours or gives way
+    gapSeconds: 0.2,          // shorter breaks in contact are ignored
+    slideAssist: 8,           // max px the player is nudged around a body
+    groupTiles: 1.5,          // Shoha this close in a narrow passage give way together
+    releaseDistance: 60,      // player farther than this...
+    releaseSeconds: 0.5,      // ...for this long: the Shoha moves back
+    maxDetourTiles: 2,        // a detour may be at most this many tiles longer
+    arriveDistance: 24,       // blocked this close to a route point counts as reaching it
+    friendCoverSeconds: 0.5,  // a Shoha may cover a friend this long
+    friendClearance: 24,      // then its body moves this far from the friend's centre
+    friendHoldDistance: 60    // a walking Shoha waits while the player is this close to that friend
+  },
 
   // DETECTION: all the tunable numbers for Milestone 3C are here
   detection: {
@@ -60,7 +86,6 @@ const CONFIG = {
 
   // FRIENDS (3echran): Milestone 4A
   friends: {
-    requiredCount: 3,               // how many friends must be collected
     minDistanceFromStartTiles: 3,   // a friend spawns at least this far from the player's start tile
     minDistanceBetweenTiles: 6,     // ...and at least this far from every other friend
     size: 16,                       // keep this <= tileSize
@@ -80,6 +105,53 @@ const CONFIG = {
     slideSpeedFactor: 6,  // a follower may slide along the trail at most this many times the player's speed
     maxPoints: 20000      // safety limit for the trail length (oldest half is dropped beyond this)
   },
+
+  // DIFFICULTY (Milestone 5): everything about progression is here
+  difficulty: {
+    friends:    { start: 3,  step: 1,   limit: 7 },    // required friends
+    timer:      { start: 75, step: -10, limit: 45 },   // khutba seconds (shorter = harder)
+    patrollers: { start: 1,  step: 1,   limit: 3 },    // ordinary patrol Shoha (the 1st never retires)
+    // one entry per round transition (Round 1->2, 2->3, ...). null = no increase.
+    // after the last entry the difficulty stays the same.
+    // The two "chaser" slots stay null until chasers exist (Stage 3).
+    schedule: [
+      "patrollers", "friends", null,
+      "timer", null /* chaser 1 */, null,
+      "friends", "timer", null,
+      "patrollers", "friends", null,
+      "timer", null /* chaser 2 */, null,
+      "friends"
+    ]
+  },
+
+  // ordinary patrol Shoha: fixed loops (Milestone 5B)
+  patrol: {
+    minSpeed: 0.6,                // x player speed, chosen at random for each one
+    maxSpeed: 1.2,
+    minSpawnDistanceTiles: 6,     // never starts closer than this to the player's start
+    color: "#ff4fa3",
+    // corners as [col, row], walked in this order
+    loops: {
+      A: [[0, 0], [4, 0], [4, 5], [0, 5]],
+      B: [[8, 0], [11, 0], [11, 5], [8, 5]],
+      C: [[5, 6], [18, 6], [18, 8], [5, 8]],
+      D: [[9, 9], [14, 9], [14, 14], [9, 14]],
+      E: [[14, 9], [19, 9], [19, 14], [14, 14]]
+    },
+    forever: {
+      order: ["B", "C", "D", "E", "A"],   // repeats
+      start: [11, 0],
+      lapsPerLoop: 2,
+      // the corner where it joins each loop
+      entry: { A: [4, 0], B: [8, 0], C: [5, 6], D: [9, 9], E: [14, 9] }
+    },
+    lapsBeforeMosque: 4,                          // the "4-lap" patrol
+    direct: [[19, 14], [9, 14], [9, 5]],          // start, then via points, then the mosque
+    stuckSeconds: 1.5                             // no movement this long: plan the leg again
+  },
+
+  // SETTINGS: the only things that survive a defeat
+  settings: { speedMultiplier: 0.8, musicOn: true },
 
   // the four named Shoha. speed = player speed x speedMultiplier
   shoha: [
@@ -264,6 +336,37 @@ viewButton.addEventListener("click", () => {
   viewButton.blur();   // give keyboard focus back to the game
 });
 
+// SETTINGS: kept in their own object, which no reset ever touches
+const settings = { ...CONFIG.settings };
+const settingsButton = document.getElementById("settingsButton");
+const settingsPanel = document.getElementById("settingsPanel");
+const speedSlider = document.getElementById("speedSlider");
+const speedValue = document.getElementById("speedValue");
+const musicToggle = document.getElementById("musicToggle");
+
+// every Shoha and follower speed is based on player.speed, so they all scale together
+function applySettings() {
+  player.speed = CONFIG.playerSpeed * settings.speedMultiplier;
+  speedValue.textContent = settings.speedMultiplier.toFixed(2) + "×";
+}
+
+settingsButton.addEventListener("click", () => {
+  settingsPanel.hidden = !settingsPanel.hidden;
+  settingsButton.blur();
+});
+speedSlider.addEventListener("input", () => {
+  settings.speedMultiplier = Number(speedSlider.value);
+  applySettings();
+});
+speedSlider.addEventListener("change", () => speedSlider.blur());   // keys go back to the game
+musicToggle.addEventListener("change", () => {
+  settings.musicOn = musicToggle.checked;                           // stored only: no audio yet
+  musicToggle.blur();
+});
+speedSlider.value = settings.speedMultiplier;
+musicToggle.checked = settings.musicOn;
+applySettings();
+
 window.addEventListener("keydown", (e) => {
   keys[e.code] = true;
   if (!e.repeat) {
@@ -272,7 +375,14 @@ window.addEventListener("keydown", (e) => {
     if (e.key.toLowerCase() === "p") showPath = !showPath;
     if (e.key.toLowerCase() === "v") showDetection = !showDetection;
     if (e.key.toLowerCase() === "t") showTrail = !showTrail;
-    if (e.key.toLowerCase() === "r") resetRound();
+    // R during play (or after a defeat) restarts the whole run from Round 1
+    if (e.key.toLowerCase() === "r" && gameState !== "won") newRun();
+    // TESTING ONLY, remove before release: start the next round normally
+    if (e.key.toLowerCase() === "n") startRound(roundNumber + 1);
+    if (e.key === "Enter" && gameState !== "playing") {
+      e.preventDefault();
+      continueGame();
+    }
     // e.key is the letter actually typed, so M also works on AZERTY keyboards
     if (e.key.toLowerCase() === "m") toggleView();
   }
@@ -336,8 +446,7 @@ function update(dt) {
     dirY /= length;
   }
 
-  moveAxis(player, dirX * player.speed * dt, 0);
-  moveAxis(player, 0, dirY * player.speed * dt);
+  movePlayer(dirX * player.speed * dt, dirY * player.speed * dt, player.speed * dt);
 }
 
 // ============================================================
@@ -357,8 +466,10 @@ function estimate(a, b) {
   return Math.abs(a.col - b.col) + Math.abs(a.row - b.row);
 }
 
-function findPath(start, goal) {
+// `banned` (optional) is a set of "col,row" tiles to avoid, used for detours
+function findPath(start, goal, banned) {
   if (isBlockedTile(start.col, start.row) || isBlockedTile(goal.col, goal.row)) return null;
+  if (banned && banned.has(goal.col + "," + goal.row)) return null;
 
   const keyOf = (t) => t.col + "," + t.row;
   const first = { col: start.col, row: start.row, g: 0, f: estimate(start, goal), parent: null };
@@ -388,6 +499,7 @@ function findPath(start, goal) {
     for (const [dc, dr] of NEIGHBOURS) {
       const next = { col: current.col + dc, row: current.row + dr };
       if (isBlockedTile(next.col, next.row) || closed.has(keyOf(next))) continue;
+      if (banned && banned.has(keyOf(next))) continue;
 
       const g = current.g + 1;
       if (bestG.has(keyOf(next)) && g >= bestG.get(keyOf(next))) continue;
@@ -411,8 +523,12 @@ let showPath = true;
 let hasLeftHome = false;
 let friends = [];            // the friends of this round
 let collectedCount = 0;      // how many of them the player has touched
-let gameState = "playing";   // "playing" or "caught"
+let gameState = "playing";   // "playing", "won" or "lost"
 let caughtBy = null;         // name of the Shoha who caught the player
+let lossReason = null;       // "caught" or "time"
+let roundNumber = 1;
+let round = null;            // difficulty values of the current round
+let timeLeft = 0;            // khutba countdown, seconds
 let dangerLevel = 0;         // 0..1, drives the red screen-edge pulse
 let timeSinceLeaving = 0;     // seconds since the player FIRST left home
 
@@ -448,7 +564,7 @@ function createShoha(data) {
     console.warn(data.name + ": no valid start or route");
   }
 
-  const size = CONFIG.shohaSize;
+  const size = CONFIG.shohaBody;
   const position = valid ? tilePosition(start, size) : { x: 0, y: 0 };
   // which way the Shoha looks, in radians (0 = right, PI/2 = down)
   let facing = degToRad(data.facing !== undefined ? data.facing : 90);
@@ -460,6 +576,15 @@ function createShoha(data) {
     data: data, size: size, x: position.x, y: position.y,
     path: path, next: 1, state: state,              // path[0] is the start tile
     visible: valid,
+    // collision (Milestone 5B)
+    anchor: { x: position.x, y: position.y },   // where it stands when waiting or inside
+    lane: { x: 0, y: 0 },     // sideways offset from the tile centre while giving way
+    yielding: false,
+    detoured: false,
+    contact: false,           // blocked by / blocking the player in this update
+    blockTimer: 0, gapTimer: 0, farTimer: 0,
+    coverTimer: 0,            // seconds spent covering a friend
+    clear: null,              // set while keeping off a friend
     // detection: every Shoha has its OWN copy of these
     facing: facing,
     alert: "calm",            // "calm", "suspicious" or "searching"
@@ -472,16 +597,98 @@ function createShoha(data) {
   };
 }
 
-function resetRound() {
+// ============================================================
+// ROUNDS AND DIFFICULTY (Milestone 5)
+// ============================================================
+// The difficulty of any round is worked out from the schedule, so it
+// can never drift: Round 1 values, plus one entry per transition.
+function difficultyFor(number) {
+  const D = CONFIG.difficulty;
+  const result = {
+    friends: D.friends.start,
+    timer: D.timer.start,
+    patrollers: D.patrollers.start,
+    increases: 0,        // how many real increases so far
+    changed: null        // which factor increased on the way into this round
+  };
+
+  for (let i = 0; i < number - 1; i++) {
+    result.changed = null;
+    const factor = D.schedule[i];                     // at most ONE factor per transition
+    if (!factor) continue;
+    const rule = D[factor];
+    const next = rule.step > 0 ? Math.min(rule.limit, result[factor] + rule.step)
+                               : Math.max(rule.limit, result[factor] + rule.step);
+    if (next === result[factor]) continue;            // already at its limit: no increase
+    result[factor] = next;
+    result.changed = factor;
+    result.increases++;
+  }
+
+  result.level = 1 + result.increases;
+  // +0.2 for every 3 increases (written like this to avoid 1.4000000000000001)
+  result.tempo = (5 + Math.floor(result.increases / 3)) / 5;
+  return result;
+}
+
+// Sets up EVERYTHING that belongs to a round. Settings are not touched.
+function startRound(number) {
+  roundNumber = number;
+  round = difficultyFor(number);
   Object.assign(player, tilePosition(CONFIG.startTile, player.size));
   hasLeftHome = false;
   timeSinceLeaving = 0;
+  timeLeft = round.timer;
   shohaList = CONFIG.shoha.map(createShoha);
+  for (let i = 1; i <= round.patrollers; i++) shohaList.push(createPatroller(i));
   gameState = "playing";
   caughtBy = null;
+  lossReason = null;
   dangerLevel = 0;
   spawnFriends();
   resetTrail();
+}
+
+// defeat or R: back to Round 1
+function newRun() {
+  startRound(1);
+}
+
+// Enter on an end screen
+function continueGame() {
+  if (gameState === "won") startRound(roundNumber + 1);
+  else if (gameState === "lost") newRun();
+}
+
+// Called once, at the END of each update. The order of these checks is the rule:
+// victory first, so it wins over a capture or time-up in the same update.
+function resolveRound() {
+  if (allFriendsCollected()) {
+    gameState = "won";
+    caughtBy = null;
+    dangerLevel = 0;
+  } else if (caughtBy !== null) {
+    gameState = "lost";
+    lossReason = "caught";
+    dangerLevel = 1;
+  } else if (timeLeft <= 0) {
+    gameState = "lost";
+    lossReason = "time";
+    dangerLevel = 0;
+  }
+}
+
+// one update of the game
+function step(dt) {
+  update(dt);            // move the player
+  recordTrail();         // ...drop a breadcrumb
+  updateFriends();       // ...collect any friend touched
+  updateFollowers(dt);   // ...move the followers along the trail
+  updateShoha(dt);       // ...then the Shoha
+  updateDetection(dt);   // ...then check who notices whom
+  timeLeft = Math.max(0, timeLeft - dt);
+  if (timeLeft < 1e-6) timeLeft = 0;   // ignore tiny rounding leftovers
+  resolveRound();        // ...and only now decide: win, loss, or carry on
 }
 
 // is the CENTRE of the player inside the home zone?
@@ -493,31 +700,512 @@ function isPlayerHome() {
   return col >= z.firstCol && col <= z.lastCol && row >= z.firstRow && row <= z.lastRow;
 }
 
+// Follows the path. The coordinate ALONG the route and the SIDEWAYS one are
+// handled separately, so giving way never changes where the Shoha looks.
 function moveAlongPath(shoha, dt) {
   // distance this Shoha may travel during this frame
   let remaining = player.speed * shoha.data.speedMultiplier * dt;
+  let sideStep = player.speed * dt;
 
   while (remaining > 0 && shoha.next < shoha.path.length) {
-    const target = tilePosition(shoha.path[shoha.next], shoha.size);
-    const dx = target.x - shoha.x;
-    const dy = target.y - shoha.y;
-    const distance = Math.hypot(dx, dy);
-    if (distance > 0) shoha.facing = Math.atan2(dy, dx);   // look where it walks
-
-    if (distance <= remaining) {
-      // reach this tile, keep the leftover distance for the next one
-      shoha.x = target.x;
-      shoha.y = target.y;
-      remaining -= distance;
-      shoha.next++;
-    } else {
-      shoha.x += (dx / distance) * remaining;
-      shoha.y += (dy / distance) * remaining;
-      remaining = 0;
+    const from = shoha.path[shoha.next - 1];
+    const to = shoha.path[shoha.next];
+    const along = from.col !== to.col ? "x" : "y";
+    const side = along === "x" ? "y" : "x";
+    const target = tilePosition(to, shoha.size);
+    if (from.col !== to.col || from.row !== to.row) {                  // look along the route
+      shoha.facing = Math.atan2(to.row - from.row, to.col - from.col);
     }
+
+    sideStep -= approach(shoha, side, target[side] + shoha.lane[side], sideStep);
+    // too far sideways (after a detour): line up first, so no wall corner is cut
+    if (Math.abs(shoha[side] - target[side]) > laneOffset() + EPS) return;
+
+    const before = shoha.contact;
+    shoha.contact = false;
+    remaining -= approach(shoha, along, target[along], remaining);
+    const blocked = shoha.contact;
+    shoha.contact = before || blocked;
+
+    const arrived = Math.abs(shoha[along] - target[along]) < EPS ||
+      (blocked && Math.hypot(shoha.x - target.x, shoha.y - target.y) <= CONFIG.collision.arriveDistance);
+    if (!arrived) return;
+
+    shoha.next++;
+    // a patroller on its way to the mosque stays in the first mosque tile it reaches
+    if (shoha.route && shoha.route.leaving && isMosqueTile(to.col, to.row)) {
+      becomeInside(shoha, to);
+      return;
+    }
+    if (blocked) break;
   }
 
-  if (shoha.next >= shoha.path.length) shoha.state = "inside";
+  if (shoha.next >= shoha.path.length) {
+    if (shoha.route) nextLeg(shoha);
+    else becomeInside(shoha, shoha.path[shoha.path.length - 1]);       // named Shoha: arrived
+  }
+}
+
+function becomeInside(shoha, tile) {
+  if (shoha.data.permanent) return;     // guarantee: never retires
+  shoha.state = "inside";
+  shoha.anchor = tilePosition(tile, shoha.size);
+}
+
+// ============================================================
+// SHOHA COLLISION (Milestone 5B)
+//   Every Shoha is solid to the player, in every state.
+//   Shoha pass through each other. Followers block nobody.
+//   Nobody is ever pushed: a move that would overlap simply stops.
+// ============================================================
+function laneOffset() { return (CONFIG.tileSize - CONFIG.shohaBody) / 2; }
+
+function overlaps(a, b) {
+  return a.x < b.x + b.size - EPS && a.x + a.size > b.x + EPS &&
+         a.y < b.y + b.size - EPS && a.y + a.size > b.y + EPS;
+}
+
+function tileOf(entity) {
+  const c = centreOf(entity);
+  return { col: Math.floor(c.x / CONFIG.tileSize), row: Math.floor(c.y / CONFIG.tileSize) };
+}
+
+function hitsWall(x, y, size) {
+  const T = CONFIG.tileSize;
+  for (let row = Math.floor(y / T); row <= Math.floor((y + size - EPS) / T); row++) {
+    for (let col = Math.floor(x / T); col <= Math.floor((x + size - EPS) / T); col++) {
+      if (isBlockedTile(col, row)) return true;
+    }
+  }
+  return false;
+}
+
+// move the player along ONE axis; returns the Shoha that stopped it (or null)
+function movePlayerAxis(axis, amount) {
+  if (amount === 0) return null;
+  moveAxis(player, axis === "x" ? amount : 0, axis === "y" ? amount : 0);
+  let stopper = null;
+  for (const shoha of shohaList) {
+    if (!shoha.visible || !overlaps(player, shoha)) continue;
+    player[axis] = amount > 0 ? shoha[axis] - player.size : shoha[axis] + shoha.size;
+    shoha.contact = true;
+    stopper = shoha;
+  }
+  return stopper;
+}
+
+function movePlayer(dx, dy, maxStep) {
+  const hitX = movePlayerAxis("x", dx);
+  const hitY = movePlayerAxis("y", dy);
+  // slide assist: only when walking straight into a body that is slightly off to one side
+  if (hitX && dy === 0) slideAround(hitX, "y", maxStep);
+  if (hitY && dx === 0) slideAround(hitY, "x", maxStep);
+}
+
+function slideAround(shoha, axis, maxStep) {
+  const back = player[axis] + player.size - shoha[axis];       // px to move toward - to get clear
+  const forward = shoha[axis] + shoha.size - player[axis];     // px to move toward + to get clear
+  const options = [[-1, back], [1, forward]].sort((a, b) => a[1] - b[1]);
+  for (const [sign, need] of options) {
+    if (need > CONFIG.collision.slideAssist) return;
+    const x = player.x + (axis === "x" ? sign * need : 0);
+    const y = player.y + (axis === "y" ? sign * need : 0);
+    if (hitsWall(x, y, player.size)) continue;
+    movePlayerAxis(axis, sign * Math.min(need, maxStep));
+    return;
+  }
+}
+
+// move one coordinate of a Shoha toward a value; returns the distance used
+function approach(shoha, axis, value, maxStep) {
+  const gap = value - shoha[axis];
+  const move = Math.sign(gap) * Math.min(Math.abs(gap), Math.max(0, maxStep));
+  if (move === 0) return 0;
+  const next = { x: shoha.x, y: shoha.y, size: shoha.size };
+  next[axis] += move;
+  if (overlaps(player, next)) {              // stop exactly at the player's edge, never push
+    shoha.contact = true;
+    const edge = move > 0 ? player[axis] - shoha.size : player[axis] + player.size;
+    if ((edge - shoha[axis]) * move <= 0) return 0;
+    next[axis] = edge;
+    if (overlaps(player, next)) return 0;
+  }
+  if (solidFor(shoha, next.x, next.y)) return 0;
+  const used = Math.abs(next[axis] - shoha[axis]);
+  shoha[axis] = next[axis];
+  return used;
+}
+
+// "vertical" / "horizontal" = a passage one tile wide, "corner", or "open"
+function passageKind(tile) {
+  const w = isBlockedTile(tile.col - 1, tile.row), e = isBlockedTile(tile.col + 1, tile.row);
+  const n = isBlockedTile(tile.col, tile.row - 1), s = isBlockedTile(tile.col, tile.row + 1);
+  if (w && e) return "vertical";
+  if (n && s) return "horizontal";
+  if ((w || e) && (n || s)) return "corner";
+  return "open";
+}
+
+function isNear(a, b, distance) {
+  const p = centreOf(a), q = centreOf(b);
+  return Math.hypot(p.x - q.x, p.y - q.y) <= distance;
+}
+
+// which way should this Shoha step aside?
+function chooseLane(shoha) {
+  const T = CONFIG.tileSize;
+  const off = laneOffset();
+  const tile = tileOf(shoha);
+  const kind = passageKind(tile);
+  const p = centreOf(player);
+  const mid = { x: (tile.col + 0.5) * T, y: (tile.row + 0.5) * T };
+  // the wall on the far side from the player (default: west / north)
+  const awayFrom = (axis) => (p[axis] < mid[axis] - 1 ? off : -off);
+
+  // join a group that is already giving way, toward the SAME wall
+  const leader = shohaList.find((o) => o !== shoha && o.yielding &&
+    isNear(o, shoha, CONFIG.collision.groupTiles * T) && passageKind(tileOf(o)) === kind);
+  if (leader && (kind === "vertical" || kind === "horizontal")) return { x: leader.lane.x, y: leader.lane.y };
+
+  if (kind === "vertical") return { x: awayFrom("x"), y: 0 };
+  if (kind === "horizontal") return { x: 0, y: awayFrom("y") };
+  if (kind === "corner") {
+    const lane = { x: isBlockedTile(tile.col - 1, tile.row) ? -off : off,
+                   y: isBlockedTile(tile.col, tile.row - 1) ? -off : off };
+    const spot = tilePosition(tile, shoha.size);
+    if (!overlaps(player, { x: spot.x + lane.x, y: spot.y + lane.y, size: shoha.size })) return lane;
+  }
+  const s = centreOf(shoha);
+  if (Math.abs(p.x - s.x) > Math.abs(p.y - s.y)) return { x: 0, y: p.y > s.y ? -off : off };
+  return { x: p.x > s.x ? -off : off, y: 0 };
+}
+
+function startYield(shoha) {
+  if (shoha.yielding) return;
+  shoha.lane = chooseLane(shoha);
+  shoha.yielding = true;
+  shoha.farTimer = 0;
+}
+
+// try to walk around the player to the SAME destination
+function tryDetour(shoha) {
+  if (shoha.detoured || shoha.next >= shoha.path.length) return false;
+  const from = tileOf(shoha);
+  const goal = shoha.path[shoha.path.length - 1];
+  const banned = new Set();
+  const T = CONFIG.tileSize;
+  for (const x of [player.x, player.x + player.size - EPS]) {
+    for (const y of [player.y, player.y + player.size - EPS]) {
+      banned.add(Math.floor(x / T) + "," + Math.floor(y / T));
+    }
+  }
+  banned.delete(from.col + "," + from.row);
+  const forbidden = forbiddenTiles(shoha);
+  const direct = findPath(from, goal, forbidden);
+  const around = findPath(from, goal, new Set([...banned, ...forbidden]));
+  if (!direct || !around || around.length < 2) return false;
+  if (around.length - direct.length > CONFIG.collision.maxDetourTiles) return false;
+  shoha.path = around;
+  shoha.next = 1;
+  shoha.detoured = true;       // blocked again in this encounter: give way instead
+  return true;
+}
+
+function isWalking(shoha) {
+  return shoha.state === "walking" && shoha.alert !== "searching";
+}
+
+// timers that decide when to give way and when to move back (end of each update)
+function updateBlocking(shoha, dt) {
+  const C = CONFIG.collision;
+  if (shoha.contact) {
+    shoha.blockTimer += dt;
+    shoha.gapTimer = 0;
+  } else {
+    shoha.gapTimer += dt;
+    if (shoha.gapTimer >= C.gapSeconds) shoha.blockTimer = 0;
+  }
+  shoha.contact = false;
+
+  if (shoha.blockTimer >= C.blockSeconds - EPS) {
+    shoha.blockTimer = 0;
+    if (!(isWalking(shoha) && !shoha.clear && tryDetour(shoha))) startYield(shoha);
+  }
+
+  // move back once the player has been away for a while
+  if (shoha.yielding || shoha.detoured) {
+    shoha.farTimer = isNear(shoha, player, C.releaseDistance) ? 0 : shoha.farTimer + dt;
+    if (shoha.farTimer >= C.releaseSeconds) {
+      shoha.yielding = false;
+      shoha.detoured = false;
+      shoha.lane = { x: 0, y: 0 };
+    }
+  }
+}
+
+// Shoha close together in a narrow passage give way together
+function spreadYield() {
+  const C = CONFIG.collision;
+  const narrow = (s) => ["vertical", "horizontal"].includes(passageKind(tileOf(s)));
+  for (const leader of shohaList) {
+    // only a Shoha the player is still close to can recruit others
+    if (!leader.yielding || !narrow(leader) || !isNear(leader, player, C.releaseDistance)) continue;
+    for (const other of shohaList) {
+      if (other !== leader && other.visible && narrow(other) &&
+          isNear(other, leader, C.groupTiles * CONFIG.tileSize)) startYield(other);
+    }
+  }
+}
+
+// a Shoha that is not walking: step aside, or go back to its spot
+function settle(shoha, dt) {
+  let target;
+  if (shoha.state === "waiting" || shoha.state === "inside") {
+    target = { x: shoha.anchor.x + shoha.lane.x, y: shoha.anchor.y + shoha.lane.y };
+  } else {                                    // searching: only the sideways step
+    const spot = tilePosition(tileOf(shoha), shoha.size);
+    target = { x: shoha.lane.x ? spot.x + shoha.lane.x : shoha.x,
+               y: shoha.lane.y ? spot.y + shoha.lane.y : shoha.y };
+  }
+  let step = player.speed * dt;
+  step -= approach(shoha, "x", target.x, step);
+  approach(shoha, "y", target.y, step);
+}
+
+// ---- never let a Shoha sit on a friend ----
+function coveredFriend(shoha) {
+  return friends.find((f) => !f.collected && overlaps(shoha, f)) || null;
+}
+
+// a spot along the passage, clear of the friend, away from the player if possible
+function findClearSpot(shoha, friend) {
+  const T = CONFIG.tileSize;
+  const fc = centreOf(friend);
+  const pc = centreOf(player);
+  const kind = passageKind(friend.tile);
+  let directions = [["x", -1], ["x", 1], ["y", -1], ["y", 1]];
+  if (kind === "vertical") directions = directions.slice(2);
+  if (kind === "horizontal") directions = directions.slice(0, 2);
+  const away = ([axis, sign]) => (fc[axis] - pc[axis]) * sign;
+  directions.sort((a, b) => away(b) - away(a));
+
+  for (const [axis, sign] of directions) {
+    const spot = { x: shoha.x, y: shoha.y, size: shoha.size };
+    spot[axis] = fc[axis] + sign * (CONFIG.collision.friendClearance + shoha.size / 2) - shoha.size / 2;
+    let free = true;
+    for (let i = 1; i <= 8 && free; i++) {
+      const at = { x: shoha.x + (spot.x - shoha.x) * i / 8,
+                   y: shoha.y + (spot.y - shoha.y) * i / 8, size: shoha.size };
+      free = !solidFor(shoha, at.x, at.y) && !overlaps(player, at);
+    }
+    if (free) return { friend: friend, axis: axis, x: spot.x, y: spot.y };
+  }
+  return null;
+}
+
+// returns true while friend-avoidance is in charge of this Shoha's movement
+function keepOffFriends(shoha, dt) {
+  const C = CONFIG.collision;
+  const under = coveredFriend(shoha);
+  shoha.coverTimer = under ? shoha.coverTimer + dt : 0;
+  if (under && shoha.coverTimer >= C.friendCoverSeconds && (!shoha.clear || shoha.clear.friend !== under)) {
+    shoha.clear = findClearSpot(shoha, under);
+  }
+  const clear = shoha.clear;
+  if (!clear) return false;
+  if (clear.friend.collected ||
+      (isWalking(shoha) && !under && !isNear(clear.friend, player, C.friendHoldDistance))) {
+    shoha.clear = null;
+    return false;
+  }
+  // move along the passage; giving way may still shift it sideways
+  const side = clear.axis === "x" ? "y" : "x";
+  const spot = tilePosition(tileOf(shoha), shoha.size);
+  let step = player.speed * dt;
+  step -= approach(shoha, clear.axis, clear[clear.axis], step);
+  if (shoha.lane[side]) approach(shoha, side, spot[side] + shoha.lane[side], step);
+  // the player moved into the way before it got clear: choose again
+  if (under && shoha.contact) shoha.clear = findClearSpot(shoha, under) || clear;
+  return true;
+}
+
+// ============================================================
+// ORDINARY PATROL SHOHA (Milestone 5B)
+//   Same movement and detection code as every Shoha, plus a "route":
+//     forever : loops B-C-D-E-A, two laps each, NEVER enters the mosque
+//     laps    : four laps of one loop, then goes to the mosque
+//     direct  : a fixed long way to the mosque
+//   A lap counts only when the corners are reached in order.
+// ============================================================
+function asTile(pair) { return { col: pair[0], row: pair[1] }; }
+
+function randomItem(list) {
+  return list[Math.floor(Math.random() * list.length)];
+}
+
+function cornerIndex(loopName, pair) {
+  return CONFIG.patrol.loops[loopName].findIndex((c) => c[0] === pair[0] && c[1] === pair[1]);
+}
+
+// May this Shoha be on mosque tiles at the moment?
+function keepsOutOfMosque(shoha) {
+  return !!shoha.route && (shoha.data.permanent || !shoha.route.leaving);
+}
+
+// the tiles its pathfinding must avoid
+function forbiddenTiles(shoha) {
+  const banned = new Set();
+  if (!keepsOutOfMosque(shoha)) return banned;
+  const z = CONFIG.mosqueZone;
+  for (let row = z.firstRow; row <= z.lastRow; row++) {
+    for (let col = z.firstCol; col <= z.lastCol; col++) banned.add(col + "," + row);
+  }
+  return banned;
+}
+
+// would a square of this size at (x, y) be somewhere this Shoha may not be?
+function solidFor(shoha, x, y) {
+  if (hitsWall(x, y, shoha.size)) return true;
+  if (!keepsOutOfMosque(shoha)) return false;
+  const T = CONFIG.tileSize;
+  const z = CONFIG.mosqueZone;
+  return x < (z.lastCol + 1) * T - EPS && x + shoha.size > z.firstCol * T + EPS &&
+         y < (z.lastRow + 1) * T - EPS && y + shoha.size > z.firstRow * T + EPS;
+}
+
+// plan the way from where the Shoha is to the next route point
+function setLeg(shoha, goal) {
+  shoha.route.goal = goal;
+  const from = tileOf(shoha);
+  const path = findPath(from, goal, forbiddenTiles(shoha));
+  if (path === null) return;                   // tried again by the stuck check
+  shoha.path = [from, ...path];                // first step back to the middle of its tile
+  shoha.next = 1;
+}
+
+function goToMosque(shoha) {
+  if (shoha.data.permanent) return;            // a permanent threat never retires
+  shoha.route.leaving = true;
+  const z = CONFIG.mosqueZone;
+  const from = tileOf(shoha);
+  let best = null;
+  for (let row = z.firstRow; row <= z.lastRow; row++) {
+    for (let col = z.firstCol; col <= z.lastCol; col++) {
+      const path = findPath(from, { col: col, row: row });
+      if (path !== null && (best === null || path.length < best.length)) best = path;
+    }
+  }
+  setLeg(shoha, best[best.length - 1]);
+}
+
+// the Shoha reached the end of a leg: decide where to go next
+function nextLeg(shoha) {
+  const P = CONFIG.patrol;
+  const r = shoha.route;
+  if (r.leaving) { becomeInside(shoha, shoha.path[shoha.path.length - 1]); return; }
+
+  if (r.role === "direct") {
+    r.point++;
+    if (r.point < P.direct.length) setLeg(shoha, asTile(P.direct[r.point]));
+    else goToMosque(shoha);
+    return;
+  }
+
+  if (r.transfer) {                            // arrived at a new loop: laps start here
+    r.transfer = false;
+    r.lapStart = r.target;
+  } else if (r.target === r.lapStart) {        // all corners visited in order: one lap
+    r.laps++;
+    r.totalLaps++;
+    if (r.role === "laps" && r.laps >= P.lapsBeforeMosque) { goToMosque(shoha); return; }
+    if (r.role === "forever" && r.laps >= P.forever.lapsPerLoop) {
+      const order = P.forever.order;
+      r.loop = order[(order.indexOf(r.loop) + 1) % order.length];
+      r.laps = 0;
+      r.transfer = true;
+      r.target = cornerIndex(r.loop, P.forever.entry[r.loop]);
+      setLeg(shoha, asTile(P.loops[r.loop][r.target]));
+      return;
+    }
+  }
+  r.target = (r.target + 1) % P.loops[r.loop].length;
+  setLeg(shoha, asTile(P.loops[r.loop][r.target]));
+}
+
+// walking, nobody in the way, yet not moving: plan the leg again
+function recoverIfStuck(shoha, dt) {
+  if (!shoha.route) return;
+  const moved = !shoha.last || Math.hypot(shoha.x - shoha.last.x, shoha.y - shoha.last.y) > 0.01;
+  shoha.last = { x: shoha.x, y: shoha.y };
+  shoha.stuckTimer = (moved || !isWalking(shoha) || shoha.contact || shoha.clear)
+    ? 0 : shoha.stuckTimer + dt;
+  if (shoha.stuckTimer >= CONFIG.patrol.stuckSeconds) {
+    shoha.stuckTimer = 0;
+    setLeg(shoha, shoha.route.goal);           // same destination, same lap count
+  }
+}
+
+// a loop and starting corner for the 4-lap patrol (never the loop of the forever patrol's start)
+function randomLapStart() {
+  const P = CONFIG.patrol;
+  const taken = [P.forever.start, P.direct[0]];
+  const choices = [];
+  for (const name of Object.keys(P.loops)) {
+    if (name === P.forever.order[0]) continue;
+    P.loops[name].forEach((c, index) => {
+      if (tileDistance(asTile(c), CONFIG.startTile) < P.minSpawnDistanceTiles) return;
+      if (taken.some((t) => t[0] === c[0] && t[1] === c[1])) return;
+      choices.push({ loop: name, index: index });
+    });
+  }
+  return randomItem(choices);
+}
+
+// number 1 = forever, 2 = four laps, 3 = direct
+function createPatroller(number) {
+  const P = CONFIG.patrol;
+  const role = ["forever", "laps", "direct"][number - 1];
+  const route = { role: role, laps: 0, totalLaps: 0, transfer: false, leaving: false };
+  let start, goal;
+
+  if (role === "direct") {
+    start = asTile(P.direct[0]);
+    route.point = 1;
+    goal = asTile(P.direct[1]);
+  } else {
+    const spot = role === "forever"
+      ? { loop: P.forever.order[0], index: cornerIndex(P.forever.order[0], P.forever.start) }
+      : randomLapStart();
+    route.loop = spot.loop;
+    route.lapStart = spot.index;
+    route.target = (spot.index + 1) % P.loops[spot.loop].length;
+    start = asTile(P.loops[spot.loop][spot.index]);
+    goal = asTile(P.loops[spot.loop][route.target]);
+  }
+
+  const shoha = createShoha({
+    id: "patrol" + number,
+    name: "Patrol " + number,
+    color: P.color,
+    patrol: true,
+    permanent: role === "forever",
+    speedMultiplier: P.minSpeed + Math.random() * (P.maxSpeed - P.minSpeed),
+    start: start,
+    goal: goal
+  });
+  shoha.route = route;
+  shoha.stuckTimer = 0;
+  setLeg(shoha, goal);
+  shoha.facing = Math.atan2(goal.row - start.row, goal.col - start.col);
+  return shoha;
+}
+
+function patrolStatus(shoha) {
+  const r = shoha.route;
+  if (r.leaving) return r.role + " -> mosque";
+  if (r.role === "direct") return "direct, point " + r.point;
+  const needed = r.role === "forever" ? CONFIG.patrol.forever.lapsPerLoop : CONFIG.patrol.lapsBeforeMosque;
+  return r.role + " " + r.loop + (r.transfer ? " (moving there)" : " lap " + r.laps + "/" + needed);
 }
 
 function updateShoha(dt) {
@@ -530,9 +1218,16 @@ function updateShoha(dt) {
         timeSinceLeaving >= shoha.data.delayAfterLeavingHome) {
       shoha.state = "walking";
     }
-    // a searching Shoha stands still; when it gives up, it simply walks on
-    if (shoha.state === "walking" && shoha.alert !== "searching") moveAlongPath(shoha, dt);
+    if (!shoha.visible) continue;
+    // a searching Shoha stands still (except to give way); when it gives up, it walks on
+    if (!keepOffFriends(shoha, dt)) {
+      if (isWalking(shoha)) moveAlongPath(shoha, dt);
+      else settle(shoha, dt);
+    }
+    recoverIfStuck(shoha, dt);
+    updateBlocking(shoha, dt);
   }
+  spreadYield();
 }
 
 // text shown in the debug box
@@ -543,6 +1238,9 @@ function shohaStatus(shoha) {
       ? " (" + Math.max(0, shoha.data.delayAfterLeavingHome - timeSinceLeaving).toFixed(1) + " s)"
       : " (player at home)";
   }
+  if (shoha.route) text += " [" + patrolStatus(shoha) + "]";
+  if (shoha.yielding) text += ", giving way";
+  if (shoha.clear) text += ", off friend";
   return shoha.data.name + ": " + text + " | " + alertText(shoha);
 }
 
@@ -574,18 +1272,23 @@ function drawShoha() {
   for (const shoha of shohaList) {
     if (!shoha.visible) continue;
     ctx.fillStyle = shoha.data.color;
-    ctx.fillRect(shoha.x, shoha.y, shoha.size, shoha.size);
+    const edge = (CONFIG.shohaSize - shoha.size) / 2;   // drawn slightly bigger than its body
+    ctx.fillRect(shoha.x - edge, shoha.y - edge, CONFIG.shohaSize, CONFIG.shohaSize);
     ctx.strokeStyle = "#000";
     ctx.lineWidth = 1;
-    ctx.strokeRect(shoha.x, shoha.y, shoha.size, shoha.size);
+    ctx.strokeRect(shoha.x - edge, shoha.y - edge, CONFIG.shohaSize, CONFIG.shohaSize);
+    if (showCollision) {                                 // C: show the solid body
+      ctx.strokeStyle = "#f00";
+      ctx.strokeRect(shoha.x, shoha.y, shoha.size, shoha.size);
+    }
 
     // name above the square, with a dark outline so it stays readable
     ctx.strokeStyle = "#000";
     ctx.lineWidth = 3;
     ctx.lineJoin = "round";   // no spikes on letters such as M
-    ctx.strokeText(shoha.data.name, shoha.x + shoha.size / 2, shoha.y - 2);
+    ctx.strokeText(shoha.data.name, shoha.x + shoha.size / 2, shoha.y - 4);
     ctx.fillStyle = "#fff";
-    ctx.fillText(shoha.data.name, shoha.x + shoha.size / 2, shoha.y - 2);
+    ctx.fillText(shoha.data.name, shoha.x + shoha.size / 2, shoha.y - 4);
   }
 }
 
@@ -686,10 +1389,8 @@ function updateDetection(dt) {
         shoha.visionTimer += dt;
         shoha.searchTimeLeft = D.searchSeconds;           // it can see you: keeps searching
         if (shoha.visionTimer > D.visionSeconds) {        // MORE than 3 seconds: caught
-          gameState = "caught";
-          caughtBy = shoha.data.name;
-          dangerLevel = 1;
-          return;
+          // only REPORT the capture; resolveRound() decides the outcome
+          if (caughtBy === null) caughtBy = shoha.data.name;
         }
       } else {
         shoha.visionTimer = 0;                            // escaped the cone: vision timer resets
@@ -840,22 +1541,45 @@ function drawTensionVignette() {
   ctx.fillRect(0, 0, w, h);
 }
 
-function drawCaughtOverlay() {
-  if (gameState !== "caught") return;
+function drawEndOverlay() {
+  if (gameState === "playing") return;
   const w = canvas.clientWidth;
   const h = canvas.clientHeight;
-  ctx.fillStyle = "rgba(0, 0, 0, 0.6)";
+  ctx.fillStyle = "rgba(0, 0, 0, 0.7)";
   ctx.fillRect(0, 0, w, h);
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
-  ctx.fillStyle = "#ff2d2d";
-  ctx.font = "bold 48px Arial";
-  ctx.fillText("CAUGHT!", w / 2, h / 2 - 30);
+
+  let title, colour, lines;
+  if (gameState === "won") {
+    const next = difficultyFor(roundNumber + 1);
+    const news = {
+      friends: "one more friend (" + next.friends + ")",
+      timer: "shorter khutba (" + next.timer + " s)",
+      patrollers: "one more patrol Shoha (" + next.patrollers + ")"
+    };
+    title = "ROUND " + roundNumber + " COMPLETE!";
+    colour = "#7CFC00";
+    lines = [
+      next.changed ? "Next round: " + news[next.changed] : "Next round: same difficulty",
+      "Press Enter to continue"
+    ];
+  } else {
+    title = lossReason === "time" ? "TIME'S UP!" : "CAUGHT!";
+    colour = "#ff2d2d";
+    lines = [
+      (lossReason === "time" ? "The khutba is over" : "Caught by " + caughtBy) +
+        " (round " + roundNumber + ")",
+      "Press Enter or R to restart from Round 1"
+    ];
+  }
+
+  ctx.fillStyle = colour;
+  ctx.font = "bold " + Math.min(44, Math.round(w / 13)) + "px Arial";
+  ctx.fillText(title, w / 2, h / 2 - 34);
   ctx.fillStyle = "#fff";
-  ctx.font = "20px Arial";
-  ctx.fillText("Caught by " + caughtBy, w / 2, h / 2 + 12);
   ctx.font = "16px Arial";
-  ctx.fillText("Press R to restart", w / 2, h / 2 + 44);
+  lines.forEach((line, i) => ctx.fillText(line, w / 2, h / 2 + 10 + i * 28));
 }
 
 
@@ -893,7 +1617,7 @@ function spawnFriends() {
 
   // 2. pick tiles one by one, keeping them spread apart
   const chosen = [];
-  while (chosen.length < F.requiredCount && allowed.length > 0) {
+  while (chosen.length < round.friends && allowed.length > 0) {
     const farEnough = allowed.filter((t) =>
       chosen.every((c) => tileDistance(t, c) >= F.minDistanceBetweenTiles));
 
@@ -913,8 +1637,8 @@ function spawnFriends() {
     allowed.splice(allowed.indexOf(pick), 1);
   }
 
-  if (chosen.length < F.requiredCount) {
-    console.warn("Friends: only " + chosen.length + " valid tiles for " + F.requiredCount + " friends.");
+  if (chosen.length < round.friends) {
+    console.warn("Friends: only " + chosen.length + " valid tiles for " + round.friends + " friends.");
   }
 
   friends = chosen.map((tile) => {
@@ -972,28 +1696,30 @@ function drawFriends() {
   }
 }
 
-// counter in the top-right corner (screen coordinates)
-function drawFriendHud() {
+// round information in the top-right corner (screen coordinates)
+function formatTime(seconds) {
+  const s = Math.ceil(seconds);
+  return Math.floor(s / 60) + ":" + String(s % 60).padStart(2, "0");
+}
+
+function drawHud() {
   const w = canvas.clientWidth;
-  const text = "Friends: " + collectedCount + " / " + CONFIG.friends.requiredCount;
-  ctx.font = "bold 20px Arial";
-  const boxWidth = ctx.measureText(text).width + 20;
+  const lines = [
+    { text: "Khutba: " + formatTime(timeLeft), colour: timeLeft <= 10 ? "#ff5c5c" : "#fff" },
+    { text: "Friends: " + collectedCount + " / " + round.friends,
+      colour: allFriendsCollected() ? "#7CFC00" : "#fff" },
+    { text: "Round: " + roundNumber, colour: "#fff" }
+  ];
+  ctx.font = "bold 16px Arial";
+  const boxWidth = Math.max(...lines.map((l) => ctx.measureText(l.text).width)) + 20;
   ctx.fillStyle = "rgba(0, 0, 0, 0.65)";
-  ctx.fillRect(w - boxWidth - 8, 8, boxWidth, 34);
+  ctx.fillRect(w - boxWidth - 8, 8, boxWidth, lines.length * 22 + 8);
   ctx.textAlign = "right";
   ctx.textBaseline = "top";
-  ctx.fillStyle = allFriendsCollected() ? "#7CFC00" : "#fff";
-  ctx.fillText(text, w - 18, 15);
-
-  if (allFriendsCollected()) {
-    // placeholder only: real victory logic comes in a later milestone
-    ctx.textAlign = "center";
-    ctx.font = "bold 16px Arial";
-    ctx.fillStyle = "rgba(0, 0, 0, 0.65)";
-    ctx.fillRect(w / 2 - 190, 8, 380, 28);
-    ctx.fillStyle = "#7CFC00";
-    ctx.fillText("All friends collected! (victory comes later)", w / 2, 13);
-  }
+  lines.forEach((l, i) => {
+    ctx.fillStyle = l.colour;
+    ctx.fillText(l.text, w - 18, 15 + i * 22);
+  });
 }
 
 
@@ -1011,7 +1737,7 @@ let trail = [];       // breadcrumbs {x, y, d}: d = distance along the trail fro
 // "tail" behind the start tile so there is always room behind the player.
 function resetTrail() {
   const T = CONFIG.tileSize;
-  const needed = 2 * (CONFIG.friends.requiredCount + 1) * CONFIG.followers.spacing;   // plenty of room behind the start
+  const needed = 2 * (round.friends + 1) * CONFIG.followers.spacing;   // plenty of room behind the start
   followers = [];
   trail = [];
   let d = 0;
@@ -1230,7 +1956,7 @@ function trailStatus() {
 }
 
 
-resetRound();
+startRound(1);
 
 // ============================================================
 // 11. CAMERA
@@ -1370,7 +2096,9 @@ function draw() {
 ,
     ...shohaList.map(shohaStatus),
     friendsStatus(),
-    trailStatus()
+    trailStatus(),
+    "settings: speed " + player.speed.toFixed(0) + " px/s, music " + (settings.musicOn ? "on" : "off") +
+      " | tempo " + round.tempo.toFixed(1) + "x (stored)"
   ];
   ctx.fillStyle = "rgba(0, 0, 0, 0.65)";
   ctx.font = "12px monospace";
@@ -1382,8 +2110,8 @@ function draw() {
   ctx.fillStyle = "#fff";
   lines.forEach((line, i) => ctx.fillText(line, 10, 9 + i * 15));
 
-  drawFriendHud();
-  drawCaughtOverlay();
+  drawHud();
+  drawEndOverlay();
 }
 
 // ============================================================
@@ -1400,14 +2128,7 @@ function loop(timestamp) {
   if (dt > CONFIG.maxDeltaTime) dt = CONFIG.maxDeltaTime;
   if (dt > 0) currentFps = Math.round(1 / dt);
 
-  if (gameState === "playing") {
-    update(dt);            // 1. move the player
-    recordTrail();         //    ...drop a breadcrumb
-    updateFriends();       //    ...collect any friend touched
-    updateFollowers(dt);   //    ...move the followers along the trail
-    updateShoha(dt);       //    ...then the Shoha
-    updateDetection(dt);   //    ...then check who notices whom
-  }
+  if (gameState === "playing") step(dt);   // 1. update the game (see step())
   resizeCanvas();      // 2. follow window size changes
   updateCamera();      // 3. aim the camera at the new position
   draw();              // 4. draw what the camera sees
