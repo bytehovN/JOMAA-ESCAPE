@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>JOMÂA ESCAPE - Milestone 2.5</title>
+<title>JOMÂA ESCAPE - Milestone 3C</title>
 <style>
   html, body { margin: 0; height: 100%; overflow: hidden; }
   body {
@@ -23,8 +23,8 @@
 <body>
 
 <header>
-  <h1>JOMÂA ESCAPE - Milestone 2.5</h1>
-  <p>Move: Arrow keys or WASD. <b>M</b> = camera view. <b>C</b> = collision layer. <b>G</b> = tile grid.</p>
+  <h1>JOMÂA ESCAPE - Milestone 3C</h1>
+  <p>Move: Arrow keys or WASD. <b>M</b> = camera view. <b>C</b> = collision layer. <b>G</b> = tile grid. <b>P</b> = Shoha routes + home zone. <b>V</b> = detection zones. <b>R</b> = restart round.</p>
   <button id="viewButton" type="button">Show full map (M)</button>
 </header>
 <canvas id="game"></canvas>
@@ -39,7 +39,40 @@ const CONFIG = {
   playerSpeed: 180,      // pixels per SECOND
   maxDeltaTime: 0.05,    // seconds; protects against huge jumps
   viewTiles: 9,          // player view: tiles visible along the SHORTER side (smaller = more zoom)
-  startTile: { col: 9, row: 7 }   // player starts in the middle of this tile
+  startTile: { col: 2, row: 9 },  // player starts at HOME's door
+
+  // leaving this rectangle of tiles starts the Father's countdown
+  homeZone: { firstCol: 0, lastCol: 4, firstRow: 9, lastRow: 14 },
+
+  shohaSize: 20,                  // keep this <= tileSize
+
+  // DETECTION: all the tunable numbers for Milestone 3C are here
+  detection: {
+    proximityRadiusTiles: 4,    // Stage A: how close counts as "near" a Shoha
+    proximitySeconds: 2,        // Stage A: time near a Shoha before it starts searching
+    visionDistanceTiles: 6,     // Stage B: how far the vision cone reaches
+    visionAngleDegrees: 70,     // Stage B: full width of the cone
+    visionSeconds: 3,           // Stage B: time inside the cone before you are caught
+    searchSeconds: 4,           // how long a Shoha keeps searching after it loses you
+    turnSpeedDegrees: 180,      // how fast a searching Shoha turns toward you
+    detectWhileWaiting: false   // false: Father does not watch while he waits at home
+  },
+
+  // the four named Shoha. speed = player speed x speedMultiplier
+  shoha: [
+    { id: "f9eeh",  name: "F9eeh",          color: "#ffffff", speedMultiplier: 0,
+      start: { col: 15, row: 2 },
+      facing: 90, detectsInside: true },   // 90 = looks down. Only F9eeh keeps watching inside the mosque.
+                               // no goal: never moves
+    { id: "father", name: "Father",         color: "#7b2cbf", speedMultiplier: 1.0,
+      start: { col: 1, row: 9 },  goal: { col: 13, row: 3 },
+      delayAfterLeavingHome: 15 },                           // seconds
+    { id: "hanoot", name: "Mool el hanoot", color: "#ff7b00", speedMultiplier: 1.3,
+      start: { col: 16, row: 9 }, goal: { col: 14, row: 3 } },
+    { id: "grandfather", name: "Grandfather", color: "#00b4d8", speedMultiplier: 0.7,
+      startFraction: 0.35,        // 35% along the route from home to the mosque
+      goal: { col: 16, row: 3 } }
+  ]
 };
 
 // ============================================================
@@ -193,6 +226,7 @@ const keys = {};
 let showCollision = false;
 let showGrid = false;
 let fullMapView = false;
+let showDetection = true;   // V: draw proximity circles and vision cones
 
 const viewButton = document.getElementById("viewButton");
 
@@ -211,6 +245,9 @@ window.addEventListener("keydown", (e) => {
   if (!e.repeat) {
     if (e.code === "KeyC") showCollision = !showCollision;
     if (e.code === "KeyG") showGrid = !showGrid;
+    if (e.key.toLowerCase() === "p") showPath = !showPath;
+    if (e.key.toLowerCase() === "v") showDetection = !showDetection;
+    if (e.key.toLowerCase() === "r") resetRound();
     // e.key is the letter actually typed, so M also works on AZERTY keyboards
     if (e.key.toLowerCase() === "m") toggleView();
   }
@@ -277,6 +314,523 @@ function update(dt) {
   moveAxis(player, dirX * player.speed * dt, 0);
   moveAxis(player, 0, dirY * player.speed * dt);
 }
+
+// ============================================================
+// A* PATHFINDING
+//    Finds a shortest route between two tiles, moving only
+//    up, down, left or right.
+//
+//    score f = g (steps taken so far) + h (estimated steps left)
+//
+//    Returns a list of tiles from start to goal,
+//    or null if there is no route.
+// ============================================================
+const NEIGHBOURS = [[1, 0], [-1, 0], [0, 1], [0, -1]];
+
+// h: steps needed if there were no buildings ("Manhattan distance")
+function estimate(a, b) {
+  return Math.abs(a.col - b.col) + Math.abs(a.row - b.row);
+}
+
+function findPath(start, goal) {
+  if (isBlockedTile(start.col, start.row) || isBlockedTile(goal.col, goal.row)) return null;
+
+  const keyOf = (t) => t.col + "," + t.row;
+  const first = { col: start.col, row: start.row, g: 0, f: estimate(start, goal), parent: null };
+  const open = [first];                          // tiles waiting to be explored
+  const bestG = new Map([[keyOf(first), 0]]);    // fewest steps found to each tile
+  const closed = new Set();                      // tiles already explored
+
+  while (open.length > 0) {
+    // take the most promising tile (lowest f; on a tie, the one closer to the goal)
+    let best = 0;
+    for (let i = 1; i < open.length; i++) {
+      const a = open[i], b = open[best];
+      if (a.f < b.f || (a.f === b.f && a.g > b.g)) best = i;
+    }
+    const current = open.splice(best, 1)[0];
+
+    if (current.col === goal.col && current.row === goal.row) {
+      // walk back through the parents to rebuild the route
+      const path = [];
+      for (let n = current; n !== null; n = n.parent) path.push({ col: n.col, row: n.row });
+      return path.reverse();
+    }
+
+    if (closed.has(keyOf(current))) continue;
+    closed.add(keyOf(current));
+
+    for (const [dc, dr] of NEIGHBOURS) {
+      const next = { col: current.col + dc, row: current.row + dr };
+      if (isBlockedTile(next.col, next.row) || closed.has(keyOf(next))) continue;
+
+      const g = current.g + 1;
+      if (bestG.has(keyOf(next)) && g >= bestG.get(keyOf(next))) continue;
+
+      bestG.set(keyOf(next), g);
+      open.push({ col: next.col, row: next.row, g: g, f: g + estimate(next, goal), parent: current });
+    }
+  }
+  return null;   // explored everything reachable and never found the goal
+}
+
+// ============================================================
+// NAMED SHOHA
+//    state: "waiting"  = has not left yet
+//           "walking"  = following the A* path
+//           "inside"   = at the mosque, no longer moving
+//           "no route" = start or goal is wrongly placed
+// ============================================================
+let shohaList = [];
+let showPath = true;
+let hasLeftHome = false;
+let gameState = "playing";   // "playing" or "caught"
+let caughtBy = null;         // name of the Shoha who caught the player
+let dangerLevel = 0;         // 0..1, drives the red screen-edge pulse
+let timeSinceLeaving = 0;     // seconds since the player FIRST left home
+
+// top-left position that puts a square in the middle of a tile
+function tilePosition(tile, size) {
+  const T = CONFIG.tileSize;
+  return { x: tile.col * T + (T - size) / 2, y: tile.row * T + (T - size) / 2 };
+}
+
+function createShoha(data) {
+  let start = data.start;
+  let path = null;
+
+  if (data.startFraction !== undefined) {
+    // take the whole home-to-mosque route and begin part of the way along it
+    const route = findPath(CONFIG.startTile, data.goal);
+    if (route !== null) {
+      const index = Math.round(data.startFraction * (route.length - 1));
+      start = route[index];
+      path = route.slice(index);
+    }
+  } else if (data.goal) {
+    path = findPath(start, data.goal);
+  }
+
+  let state = data.delayAfterLeavingHome ? "waiting" : "walking";
+  if (!data.goal) state = "inside";                 // F9eeh is already there
+
+  const valid = start !== undefined && !isBlockedTile(start.col, start.row) &&
+                (!data.goal || path !== null);
+  if (!valid) {
+    state = "no route";
+    console.warn(data.name + ": no valid start or route");
+  }
+
+  const size = CONFIG.shohaSize;
+  const position = valid ? tilePosition(start, size) : { x: 0, y: 0 };
+  // which way the Shoha looks, in radians (0 = right, PI/2 = down)
+  let facing = degToRad(data.facing !== undefined ? data.facing : 90);
+  if (path !== null && path.length > 1) {
+    facing = Math.atan2(path[1].row - path[0].row, path[1].col - path[0].col);
+  }
+
+  return {
+    data: data, size: size, x: position.x, y: position.y,
+    path: path, next: 1, state: state,              // path[0] is the start tile
+    visible: valid,
+    // detection: every Shoha has its OWN copy of these
+    facing: facing,
+    alert: "calm",            // "calm", "suspicious" or "searching"
+    proximityTimer: 0,        // seconds the player has been near (Stage A)
+    visionTimer: 0,           // seconds the player has been inside the cone (Stage B)
+    searchTimeLeft: 0,        // seconds before a searching Shoha gives up
+    lastKnownAngle: facing,   // direction where it last sensed the player
+    inProximity: false,       // updated every frame (used for drawing)
+    inCone: false
+  };
+}
+
+function resetRound() {
+  Object.assign(player, tilePosition(CONFIG.startTile, player.size));
+  hasLeftHome = false;
+  timeSinceLeaving = 0;
+  shohaList = CONFIG.shoha.map(createShoha);
+  gameState = "playing";
+  caughtBy = null;
+  dangerLevel = 0;
+}
+
+// is the CENTRE of the player inside the home zone?
+function isPlayerHome() {
+  const T = CONFIG.tileSize;
+  const col = Math.floor((player.x + player.size / 2) / T);
+  const row = Math.floor((player.y + player.size / 2) / T);
+  const z = CONFIG.homeZone;
+  return col >= z.firstCol && col <= z.lastCol && row >= z.firstRow && row <= z.lastRow;
+}
+
+function moveAlongPath(shoha, dt) {
+  // distance this Shoha may travel during this frame
+  let remaining = player.speed * shoha.data.speedMultiplier * dt;
+
+  while (remaining > 0 && shoha.next < shoha.path.length) {
+    const target = tilePosition(shoha.path[shoha.next], shoha.size);
+    const dx = target.x - shoha.x;
+    const dy = target.y - shoha.y;
+    const distance = Math.hypot(dx, dy);
+    if (distance > 0) shoha.facing = Math.atan2(dy, dx);   // look where it walks
+
+    if (distance <= remaining) {
+      // reach this tile, keep the leftover distance for the next one
+      shoha.x = target.x;
+      shoha.y = target.y;
+      remaining -= distance;
+      shoha.next++;
+    } else {
+      shoha.x += (dx / distance) * remaining;
+      shoha.y += (dy / distance) * remaining;
+      remaining = 0;
+    }
+  }
+
+  if (shoha.next >= shoha.path.length) shoha.state = "inside";
+}
+
+function updateShoha(dt) {
+  // once the player has left, the clock keeps running, even if they go back
+  if (hasLeftHome) timeSinceLeaving += dt;
+  else if (!isPlayerHome()) hasLeftHome = true;
+
+  for (const shoha of shohaList) {
+    if (shoha.state === "waiting" && hasLeftHome &&
+        timeSinceLeaving >= shoha.data.delayAfterLeavingHome) {
+      shoha.state = "walking";
+    }
+    // a searching Shoha stands still; when it gives up, it simply walks on
+    if (shoha.state === "walking" && shoha.alert !== "searching") moveAlongPath(shoha, dt);
+  }
+}
+
+// text shown in the debug box
+function shohaStatus(shoha) {
+  let text = shoha.state;
+  if (shoha.state === "waiting") {
+    text += hasLeftHome
+      ? " (" + Math.max(0, shoha.data.delayAfterLeavingHome - timeSinceLeaving).toFixed(1) + " s)"
+      : " (player at home)";
+  }
+  return shoha.data.name + ": " + text + " | " + alertText(shoha);
+}
+
+function drawShoha() {
+  const T = CONFIG.tileSize;
+
+  if (showPath) {
+    const z = CONFIG.homeZone;
+    ctx.strokeStyle = "#ffd60a";
+    ctx.lineWidth = 2;
+    ctx.setLineDash([8, 6]);
+    ctx.strokeRect(z.firstCol * T, z.firstRow * T,
+                   (z.lastCol - z.firstCol + 1) * T, (z.lastRow - z.firstRow + 1) * T);
+    ctx.setLineDash([]);
+
+    for (const shoha of shohaList) {
+      if (shoha.path === null) continue;
+      ctx.strokeStyle = shoha.data.color;
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      for (const tile of shoha.path) ctx.lineTo((tile.col + 0.5) * T, (tile.row + 0.5) * T);
+      ctx.stroke();
+    }
+  }
+
+  ctx.textAlign = "center";
+  ctx.textBaseline = "bottom";
+  ctx.font = "bold 10px Arial";
+  for (const shoha of shohaList) {
+    if (!shoha.visible) continue;
+    ctx.fillStyle = shoha.data.color;
+    ctx.fillRect(shoha.x, shoha.y, shoha.size, shoha.size);
+    ctx.strokeStyle = "#000";
+    ctx.lineWidth = 1;
+    ctx.strokeRect(shoha.x, shoha.y, shoha.size, shoha.size);
+
+    // name above the square, with a dark outline so it stays readable
+    ctx.strokeStyle = "#000";
+    ctx.lineWidth = 3;
+    ctx.lineJoin = "round";   // no spikes on letters such as M
+    ctx.strokeText(shoha.data.name, shoha.x + shoha.size / 2, shoha.y - 2);
+    ctx.fillStyle = "#fff";
+    ctx.fillText(shoha.data.name, shoha.x + shoha.size / 2, shoha.y - 2);
+  }
+}
+
+// ============================================================
+// DETECTION (Milestone 3C)
+//   Each Shoha has its own alert state and timers:
+//     "calm"       = has noticed nothing
+//     "suspicious" = player is inside the proximity radius (timer counts up)
+//     "searching"  = stopped, turning toward the player, vision cone active
+//   Walls block everything: nothing can be sensed through a blocked tile.
+// ============================================================
+function degToRad(degrees) { return degrees * Math.PI / 180; }
+
+// smallest signed difference between two angles, between -PI and +PI
+function angleDifference(a, b) {
+  let d = a - b;
+  while (d > Math.PI) d -= 2 * Math.PI;
+  while (d < -Math.PI) d += 2 * Math.PI;
+  return d;
+}
+
+// rotate a Shoha toward an angle, by at most maxStep radians
+function turnToward(shoha, targetAngle, maxStep) {
+  const d = angleDifference(targetAngle, shoha.facing);
+  if (Math.abs(d) <= maxStep) shoha.facing = targetAngle;
+  else shoha.facing += Math.sign(d) * maxStep;
+}
+
+function centreOf(entity) {
+  return { x: entity.x + entity.size / 2, y: entity.y + entity.size / 2 };
+}
+
+// Walk along the straight line between two points. If any point on it is
+// inside a blocked tile (from the collision map), a wall is in the way.
+function hasLineOfSight(x1, y1, x2, y2) {
+  const T = CONFIG.tileSize;
+  const length = Math.hypot(x2 - x1, y2 - y1);
+  const steps = Math.max(1, Math.ceil(length / (T / 8)));   // one check every 5 px
+  for (let i = 0; i <= steps; i++) {
+    const t = i / steps;
+    const x = x1 + (x2 - x1) * t;
+    const y = y1 + (y2 - y1) * t;
+    if (isBlockedTile(Math.floor(x / T), Math.floor(y / T))) return false;
+  }
+  return true;
+}
+
+// Is this Shoha allowed to watch for the player right now?
+function canDetect(shoha) {
+  if (!shoha.visible || shoha.state === "no route") return false;
+  if (shoha.state === "inside") return shoha.data.detectsInside === true;   // only F9eeh
+  if (shoha.state === "waiting") return CONFIG.detection.detectWhileWaiting;
+  return true;
+}
+
+function clearDetection(shoha) {
+  shoha.alert = "calm";
+  shoha.proximityTimer = 0;
+  shoha.visionTimer = 0;
+  shoha.searchTimeLeft = 0;
+  shoha.inProximity = false;
+  shoha.inCone = false;
+}
+
+function updateDetection(dt) {
+  const D = CONFIG.detection;
+  const T = CONFIG.tileSize;
+  const halfCone = degToRad(D.visionAngleDegrees) / 2;
+  const turnStep = degToRad(D.turnSpeedDegrees) * dt;
+  const p = centreOf(player);
+  let targetDanger = 0;
+
+  for (const shoha of shohaList) {
+    if (!canDetect(shoha)) { clearDetection(shoha); continue; }
+
+    const s = centreOf(shoha);
+    const dx = p.x - s.x;
+    const dy = p.y - s.y;
+    const distance = Math.hypot(dx, dy);
+    const angleToPlayer = Math.atan2(dy, dx);
+
+    // 1. is there a clear line (no wall) between this Shoha and the player?
+    const reach = Math.max(D.proximityRadiusTiles, D.visionDistanceTiles) * T;
+    const clear = distance <= reach && hasLineOfSight(s.x, s.y, p.x, p.y);
+
+    // 2. the two zones (both need the clear line)
+    shoha.inProximity = clear && distance <= D.proximityRadiusTiles * T;
+    shoha.inCone = clear && distance <= D.visionDistanceTiles * T &&
+                   Math.abs(angleDifference(angleToPlayer, shoha.facing)) <= halfCone;
+
+    // 3. the state machine
+    if (shoha.alert === "searching") {
+      // remember where the player was last sensed, and turn toward that spot
+      if (shoha.inProximity || shoha.inCone) shoha.lastKnownAngle = angleToPlayer;
+      turnToward(shoha, shoha.lastKnownAngle, turnStep);
+
+      if (shoha.inCone) {
+        shoha.visionTimer += dt;
+        shoha.searchTimeLeft = D.searchSeconds;           // it can see you: keeps searching
+        if (shoha.visionTimer > D.visionSeconds) {        // MORE than 3 seconds: caught
+          gameState = "caught";
+          caughtBy = shoha.data.name;
+          dangerLevel = 1;
+          return;
+        }
+      } else {
+        shoha.visionTimer = 0;                            // escaped the cone: vision timer resets
+        shoha.searchTimeLeft -= dt;
+        if (shoha.searchTimeLeft <= 0) clearDetection(shoha);   // gives up, walks on
+      }
+    } else if (shoha.inProximity) {
+      shoha.alert = "suspicious";
+      shoha.proximityTimer += dt;
+      if (shoha.proximityTimer > D.proximitySeconds) {    // MORE than 2 seconds: start searching
+        shoha.alert = "searching";
+        shoha.proximityTimer = 0;
+        shoha.visionTimer = 0;
+        shoha.searchTimeLeft = D.searchSeconds;
+        shoha.lastKnownAngle = angleToPlayer;
+      }
+    } else {
+      shoha.alert = "calm";                               // left the radius: suspicion disappears
+      shoha.proximityTimer = 0;
+      // F9eeh goes back to looking the way he was set up to look
+      if (shoha.state === "inside" && shoha.data.facing !== undefined) {
+        turnToward(shoha, degToRad(shoha.data.facing), turnStep);
+      }
+    }
+
+    // 4. how dangerous does this feel? (drives the screen-edge pulse)
+    if (shoha.alert === "suspicious") {
+      targetDanger = Math.max(targetDanger, 0.15 + 0.25 * Math.min(1, shoha.proximityTimer / D.proximitySeconds));
+    } else if (shoha.alert === "searching") {
+      targetDanger = Math.max(targetDanger,
+        shoha.inCone ? 0.5 + 0.5 * Math.min(1, shoha.visionTimer / D.visionSeconds) : 0.4);
+    }
+  }
+
+  dangerLevel += (targetDanger - dangerLevel) * Math.min(1, dt * 8);   // ease in and out
+}
+
+// short text for the debug box
+function alertText(shoha) {
+  const D = CONFIG.detection;
+  if (!canDetect(shoha)) return shoha.state === "inside" ? "off duty" : "not watching";
+  if (shoha.alert === "suspicious") {
+    return "suspicious " + shoha.proximityTimer.toFixed(1) + "/" + D.proximitySeconds;
+  }
+  if (shoha.alert === "searching") {
+    return "SEARCH vision " + shoha.visionTimer.toFixed(1) + "/" + D.visionSeconds +
+           " left " + shoha.searchTimeLeft.toFixed(1);
+  }
+  return "calm";
+}
+
+// how far a ray travels from (x, y) before it hits a wall
+function rayLength(x, y, angle, maxDistance) {
+  const T = CONFIG.tileSize;
+  const step = 4;
+  const cos = Math.cos(angle);
+  const sin = Math.sin(angle);
+  for (let d = 0; d <= maxDistance; d += step) {
+    if (isBlockedTile(Math.floor((x + cos * d) / T), Math.floor((y + sin * d) / T))) {
+      return Math.max(0, d - step);
+    }
+  }
+  return maxDistance;
+}
+
+// proximity circle (debug only) and vision cone; the cone stops at walls
+function drawDetectionZones() {
+  const D = CONFIG.detection;
+  const T = CONFIG.tileSize;
+  const half = degToRad(D.visionAngleDegrees) / 2;
+
+  for (const shoha of shohaList) {
+    if (!shoha.visible || !canDetect(shoha)) continue;
+    const searching = shoha.alert === "searching";
+    if (!showDetection && !searching) continue;   // a searching Shoha always shows its cone
+
+    const c = centreOf(shoha);
+
+    if (showDetection) {
+      ctx.strokeStyle = "rgba(255, 255, 255, 0.5)";
+      ctx.lineWidth = 1;
+      ctx.setLineDash([6, 6]);
+      ctx.beginPath();
+      ctx.arc(c.x, c.y, D.proximityRadiusTiles * T, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+
+    const rays = 24;
+    ctx.beginPath();
+    ctx.moveTo(c.x, c.y);
+    for (let i = 0; i <= rays; i++) {
+      const angle = shoha.facing - half + (2 * half * i) / rays;
+      const length = rayLength(c.x, c.y, angle, D.visionDistanceTiles * T);
+      ctx.lineTo(c.x + Math.cos(angle) * length, c.y + Math.sin(angle) * length);
+    }
+    ctx.closePath();
+    ctx.fillStyle = searching
+      ? (shoha.inCone ? "rgba(255, 0, 0, 0.35)" : "rgba(255, 120, 0, 0.28)")
+      : "rgba(255, 255, 0, 0.15)";
+    ctx.fill();
+  }
+}
+
+// "?" while suspicious, "!" while searching, plus a small timer bar
+function drawAlertMarkers() {
+  const D = CONFIG.detection;
+  for (const shoha of shohaList) {
+    if (!shoha.visible || shoha.alert === "calm") continue;
+    const searching = shoha.alert === "searching";
+    const cx = shoha.x + shoha.size / 2;
+    const colour = searching ? "#ff2d2d" : "#ffd60a";
+
+    ctx.textAlign = "center";
+    ctx.textBaseline = "bottom";
+    ctx.font = searching ? "bold 22px Arial" : "bold 16px Arial";
+    ctx.lineWidth = 3;
+    ctx.lineJoin = "round";
+    ctx.strokeStyle = "#000";
+    ctx.strokeText(searching ? "!" : "?", cx, shoha.y - 14);
+    ctx.fillStyle = colour;
+    ctx.fillText(searching ? "!" : "?", cx, shoha.y - 14);
+
+    const fraction = searching ? shoha.visionTimer / D.visionSeconds
+                               : shoha.proximityTimer / D.proximitySeconds;
+    const w = 28;
+    const x0 = cx - w / 2;
+    const y0 = shoha.y + shoha.size + 3;
+    ctx.fillStyle = "#000";
+    ctx.fillRect(x0 - 1, y0 - 1, w + 2, 6);
+    ctx.fillStyle = colour;
+    ctx.fillRect(x0, y0, w * Math.min(1, fraction), 4);
+  }
+}
+
+// red glow around the screen edges: stronger and faster the closer the danger
+function drawTensionVignette() {
+  if (dangerLevel < 0.01) return;
+  const w = canvas.clientWidth;
+  const h = canvas.clientHeight;
+  const pulseSpeed = 3 + 7 * dangerLevel;
+  const pulse = 0.8 + 0.2 * Math.sin(performance.now() / 1000 * pulseSpeed);
+  const alpha = Math.min(0.85, dangerLevel * 0.8) * pulse;
+  const g = ctx.createRadialGradient(w / 2, h / 2, Math.min(w, h) * 0.3, w / 2, h / 2, Math.hypot(w, h) / 2);
+  g.addColorStop(0, "rgba(180, 0, 0, 0)");
+  g.addColorStop(1, "rgba(180, 0, 0, " + alpha.toFixed(3) + ")");
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, w, h);
+}
+
+function drawCaughtOverlay() {
+  if (gameState !== "caught") return;
+  const w = canvas.clientWidth;
+  const h = canvas.clientHeight;
+  ctx.fillStyle = "rgba(0, 0, 0, 0.6)";
+  ctx.fillRect(0, 0, w, h);
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillStyle = "#ff2d2d";
+  ctx.font = "bold 48px Arial";
+  ctx.fillText("CAUGHT!", w / 2, h / 2 - 30);
+  ctx.fillStyle = "#fff";
+  ctx.font = "20px Arial";
+  ctx.fillText("Caught by " + caughtBy, w / 2, h / 2 + 12);
+  ctx.font = "16px Arial";
+  ctx.fillText("Press R to restart", w / 2, h / 2 + 44);
+}
+
+
+resetRound();
 
 // ============================================================
 // 11. CAMERA
@@ -386,6 +940,10 @@ function draw() {
   if (showCollision) drawCollisionOverlay();
   if (showGrid) drawGridLines();
 
+  drawDetectionZones();   // cones under the Shoha
+  drawShoha();
+  drawAlertMarkers();     // ? and ! above them
+
   // player
   ctx.fillStyle = "#e63946";
   ctx.fillRect(player.x, player.y, player.size, player.size);
@@ -396,6 +954,7 @@ function draw() {
   // 3. debug text: back to screen coordinates so it stays in the corner
   const ratio = window.devicePixelRatio || 1;
   ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+  drawTensionVignette();
 
   const T = CONFIG.tileSize;
   const centreCol = Math.floor((player.x + player.size / 2) / T);
@@ -405,14 +964,20 @@ function draw() {
     "world:  " + player.x.toFixed(0) + ", " + player.y.toFixed(0) + "   tile: " + centreCol + "," + centreRow,
     "camera: " + camera.x.toFixed(0) + ", " + camera.y.toFixed(0) + "   zoom: " + camera.zoom.toFixed(2),
     "screen: " + onScreen.x.toFixed(0) + ", " + onScreen.y.toFixed(0) + "   fps: " + currentFps
+,
+    ...shohaList.map(shohaStatus)
   ];
   ctx.fillStyle = "rgba(0, 0, 0, 0.65)";
-  ctx.fillRect(4, 4, 270, 52);
+  ctx.font = "12px monospace";
+  const boxWidth = Math.max(270, ...lines.map((l) => ctx.measureText(l).width + 12));
+  ctx.fillRect(4, 4, boxWidth, lines.length * 15 + 7);
   ctx.textAlign = "left";
   ctx.textBaseline = "top";
   ctx.font = "12px monospace";
   ctx.fillStyle = "#fff";
   lines.forEach((line, i) => ctx.fillText(line, 10, 9 + i * 15));
+
+  drawCaughtOverlay();
 }
 
 // ============================================================
@@ -429,7 +994,11 @@ function loop(timestamp) {
   if (dt > CONFIG.maxDeltaTime) dt = CONFIG.maxDeltaTime;
   if (dt > 0) currentFps = Math.round(1 / dt);
 
-  update(dt);          // 1. move the player
+  if (gameState === "playing") {
+    update(dt);            // 1. move the player
+    updateShoha(dt);       //    ...then the Shoha
+    updateDetection(dt);   //    ...then check who notices whom
+  }
   resizeCanvas();      // 2. follow window size changes
   updateCamera();      // 3. aim the camera at the new position
   draw();              // 4. draw what the camera sees
