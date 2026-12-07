@@ -41,9 +41,7 @@ Not every round increases the difficulty. I want the progression to feel deliber
 
 ## Current build
 
-The current playable version is **Milestone 5B — Stage 3**.
-
-It includes:
+The current playable version includes:
 
 - Player movement and obstacle collision.
 - A neighbourhood tile map with a following camera and full-map view.
@@ -54,63 +52,6 @@ It includes:
 - Two chaser types introduced at different points in the progression.
 - A khutba countdown, win and defeat states, and round progression.
 - Settings for movement speed and the music toggle.
-
-**The Stage 3 build has been tested by me in the browser.** It is a working prototype, not the finished game.
-
-Some parts of the final vision are still being developed, especially the definitive neighbourhood artwork, visual polish, audio and further gameplay refinement. The current prototype should not be mistaken for the final presentation of the game.
-
-## My vision for the final version
-
-I intend to continue developing JOMÂA ESCAPE beyond this prototype.
-
-My goal is to build a more complete and visually cohesive game, with:
-
-- A detailed HD pixel-art neighbourhood inspired by Moroccan urban environments.
-- A definitive map that preserves the layout and identity of the neighbourhood.
-- More polished character designs, animations and visual feedback.
-- Sound effects and a soundtrack that responds to the game's progression.
-- More refined patrol and chaser behaviour.
-- Better balancing and playtesting across the rounds.
-- A more complete and intuitive user experience.
-
-I want the final result to feel like a small, recognisable world that the player can learn and navigate, rather than just a collection of mechanics.
-
-## Development approach
-
-I am building this project incrementally.
-
-Instead of trying to create the entire game at once, I divided the work into milestones. Each milestone introduces a set of features, which I review and test before moving forward.
-
-I use AI tools as part of the development process, but the project is guided by my own decisions.
-
-My role includes:
-
-- Defining the concept and the intended player experience.
-- Writing and refining gameplay rules.
-- Making design decisions about characters, movement, detection and progression.
-- Directing AI-assisted implementation through specifications and iterative prompts.
-- Reviewing the generated work, identifying problems and requesting corrections.
-- Testing the playable builds myself and deciding whether the results match the intended behaviour.
-
-For me, using AI is not simply about asking it to generate a game. It is about learning how to communicate a clear idea, break it into manageable problems, evaluate the output and keep control of the direction of the project.
-
-## Technology
-
-- **HTML5**
-- **CSS**
-- **JavaScript**
-- **HTML Canvas**
-- **AI-assisted development**
-
-The current prototype is a standalone HTML file and does not require a build system or external libraries.
-
-## Running the prototype
-
-1. Download or clone this repository.
-2. Open `index_milestone5B_stage3.html` in a modern web browser.
-3. Start playing.
-
-No installation is required for the current prototype.
 
 ### Controls
 
